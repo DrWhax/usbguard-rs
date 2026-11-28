@@ -341,13 +341,21 @@ impl UsbGuardApp {
                                     include_port: self.pin_permanent_to_port,
                                 });
                             }
-                        } else if ui.button("Block (1h)").clicked() {
-                            let _ = self.cmd_tx.send(DaemonCommand::SetTemporaryOverride {
-                                hash: dev.hash.clone(),
-                                action: Action::Block,
-                                ttl_secs: 3600,
-                                reason: String::from("gui-block"),
-                            });
+                        } else {
+                            if ui.button("Allow Permanently").clicked() {
+                                let _ = self.cmd_tx.send(DaemonCommand::AllowDevicePermanently {
+                                    hash: dev.hash.clone(),
+                                    include_port: self.pin_permanent_to_port,
+                                });
+                            }
+                            if ui.button("Block (1h)").clicked() {
+                                let _ = self.cmd_tx.send(DaemonCommand::SetTemporaryOverride {
+                                    hash: dev.hash.clone(),
+                                    action: Action::Block,
+                                    ttl_secs: 3600,
+                                    reason: String::from("gui-block"),
+                                });
+                            }
                         }
 
                         if ui

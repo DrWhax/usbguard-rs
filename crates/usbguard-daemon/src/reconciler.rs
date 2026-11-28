@@ -207,15 +207,32 @@ impl<B: SysFsBackend> Reconciler<B> {
             )?;
         }
 
-        let decision = match mode {
-            ReconcileMode::InitialEnumeration => decide_present(&self.policy, &device),
-            ReconcileMode::Runtime => {
-                let ov = self.overrides.get_active(&device.hash, now);
-                decide(&self.policy, &device, ov.as_ref())
+        let decision = if device.is_controller {
+            match self.overrides.get_active(&device.hash, now) {
+                Some(ov) => decide(&self.policy, &device, Some(&ov)),
+                None => decide_present(&self.policy, &device),
+            }
+        } else {
+            match mode {
+                ReconcileMode::InitialEnumeration => decide_present(&self.policy, &device),
+                ReconcileMode::Runtime => {
+                    let ov = self.overrides.get_active(&device.hash, now);
+                    decide(&self.policy, &device, ov.as_ref())
+                }
             }
         };
 
-        self.backend.apply_decision(sysfs_path, &decision)?;
+        // Never rewrite `authorized` on an already-authorized host controller when
+        // `present_controller_action = "keep"` is in effect.
+        let skip_keep_controller = device.is_controller
+            && device.authorized
+            && decision.source == usbguard_core::decision::DecisionSource::PresentPolicy
+            && self.policy.defaults.present_controller_action
+                == usbguard_core::policy::PresentAction::Keep;
+
+        if !skip_keep_controller {
+            self.backend.apply_decision(sysfs_path, &decision)?;
+        }
         self.audit_log.push(AuditRecord::device_evaluated(
             self.daemon_identity,
             &device,
@@ -458,5 +475,43 @@ mod tests {
         assert!(dir.join(usbguard_sysfs::policy_fs::GUI_DROPIN_FILENAME).exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_policy_and_overrides_never_block_host_controllers() {
+        let mut hub_desc = vec![
+            18, 1, 0x00, 0x02, 0x09, 0x00, 0x01, 64, 0x6b, 0x1d, 0x02, 0x00, 0x00, 0x06, 0, 0, 0,
+            1,
+        ];
+        hub_desc.extend_from_slice(&[9, 2, 18, 0, 1, 1, 0, 0xe0, 0]);
+        hub_desc.extend_from_slice(&[9, 4, 0, 0, 1, 0x09, 0x00, 0x00, 0]);
+
+        let mut sysfs = MockSysFs::new();
+        sysfs.insert_device(RawSysFsDeviceData {
+            sysfs_path: "/devices/pci0/usb1".into(),
+            port: "usb1".into(),
+            name: "xHCI Host Controller".into(),
+            serial: "0000:00:14.0".into(),
+            connect_type: "".into(),
+            parent_hash: compute_parent_path_hash("/devices/pci0"),
+            authorized: true,
+            raw_descriptors: hub_desc,
+        });
+
+        let actor = PeerIdentity {
+            uid: 0,
+            gid: 0,
+            pid: 1,
+        };
+        let mut reconciler = Reconciler::new(sysfs, Policy::default(), actor, false);
+        let now = Instant::now();
+        reconciler
+            .reconcile_all(ReconcileMode::InitialEnumeration, now)
+            .unwrap();
+        assert!(reconciler.backend().devices.get("/devices/pci0/usb1").unwrap().raw.authorized);
+
+        // Reloading policy (which has zero controller rules!) MUST keep usb1 authorized.
+        reconciler.reload_policy(Policy::default(), actor, now).unwrap();
+        assert!(reconciler.backend().devices.get("/devices/pci0/usb1").unwrap().raw.authorized);
     }
 }

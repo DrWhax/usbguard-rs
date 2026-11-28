@@ -41,7 +41,7 @@ The `[defaults]` section sets system-wide fallback behavior.
 | Key | Allowed Values | Default | Meaning |
 | --- | --- | --- | --- |
 | `controller_authorized_default` | `"none"`, `"internal"`, `"keep"` | `"none"` | Value written to controller `authorized_default`. `"internal"` falls back to `"none"` if the kernel rejects `2`. |
-| `interface_authorized_default` | `"none"`, `"all"` | `"none"` | Value written to controller `interface_authorized_default` when the kernel exposes it. |
+| `interface_authorized_default` | `"none"`, `"all"` | `"all"` | Value written to controller `interface_authorized_default` when the kernel exposes it. Set `"none"` for pre-probe per-interface lockdown. |
 | `implicit_action` | `"block"`, `"reject"` | `"block"` | Action for devices that match no rule. `"allow"` is forbidden. |
 | `present_device_action` | `"apply_policy"`, `"keep"`, `"block"`, `"reject"` | `"apply_policy"` | Action for devices already present when the daemon starts. |
 | `present_controller_action` | `"keep"`, `"block"`, `"reject"`, `"apply_policy"` | `"keep"` | Action for USB host controllers present when the daemon starts. |

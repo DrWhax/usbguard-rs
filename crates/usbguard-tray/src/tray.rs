@@ -32,11 +32,11 @@ struct UsbGuardTray {
                 .collect()
         }
 
-        fn allowed_count(&self) -> usize {
+        fn allowed_devices(&self) -> Vec<&DeviceInfo> {
             self.devices
                 .iter()
                 .filter(|d| !d.is_controller && d.authorized)
-                .count()
+                .collect()
         }
     }
 
@@ -63,129 +63,214 @@ struct UsbGuardTray {
             }]
         }
 
-        fn tool_tip(&self) -> ToolTip {
-            let blocked = self.blocked_devices().len();
-            let allowed = self.allowed_count();
-            ToolTip {
-                title: String::from("usbguard-rs"),
-                description: format!("{allowed} authorized, {blocked} blocked"),
-                ..ToolTip::default()
+    fn tool_tip(&self) -> ToolTip {
+        let blocked = self.blocked_devices().len();
+        let allowed = self.allowed_devices().len();
+        ToolTip {
+            title: String::from("usbguard-rs"),
+            description: format!("{allowed} authorized, {blocked} blocked"),
+            ..ToolTip::default()
+        }
+    }
+
+    fn activate(&mut self, _x: i32, _y: i32) {
+        let _ = self.ui_tx.send(UiCommand::ToggleWindow);
+        (self.wake_ui)();
+    }
+
+    fn menu(&self) -> Vec<MenuItem<Self>> {
+        let blocked = self.blocked_devices();
+        let allowed = self.allowed_devices();
+
+        let mut items: Vec<MenuItem<Self>> = vec![
+            StandardItem {
+                label: String::from("Open USBGuard Window"),
+                activate: Box::new(|this: &mut Self| {
+                    let _ = this.ui_tx.send(UiCommand::ShowWindow);
+                    (this.wake_ui)();
+                }),
+                ..StandardItem::default()
             }
-        }
+            .into(),
+            StandardItem {
+                label: format!("Status: {} authorized, {} blocked", allowed.len(), blocked.len()),
+                enabled: false,
+                ..StandardItem::default()
+            }
+            .into(),
+            MenuItem::Separator,
+        ];
 
-        fn activate(&mut self, _x: i32, _y: i32) {
-            let _ = self.ui_tx.send(UiCommand::ToggleWindow);
-            (self.wake_ui)();
-        }
-
-        fn menu(&self) -> Vec<MenuItem<Self>> {
-            let blocked = self.blocked_devices();
-            let allowed = self.allowed_count();
-
-            let mut items: Vec<MenuItem<Self>> = vec![
+        if blocked.is_empty() {
+            items.push(
                 StandardItem {
-                    label: String::from("Open USBGuard Window"),
-                    activate: Box::new(|this: &mut Self| {
-                        let _ = this.ui_tx.send(UiCommand::ShowWindow);
-                        (this.wake_ui)();
-                    }),
-                    ..StandardItem::default()
-                }
-                .into(),
-                StandardItem {
-                    label: format!("Status: {allowed} authorized, {} blocked", blocked.len()),
+                    label: String::from("No blocked USB devices"),
                     enabled: false,
                     ..StandardItem::default()
                 }
                 .into(),
-                MenuItem::Separator,
-            ];
-
-            if blocked.is_empty() {
+            );
+        } else {
+            for dev in blocked {
+                let hash_15 = dev.hash.clone();
+                let hash_60 = dev.hash.clone();
+                let hash_24 = dev.hash.clone();
+                let hash_perm = dev.hash.clone();
+                let hash_rej = dev.hash.clone();
+                let label = format!("Blocked: {} ({})", dev.display_name(), dev.device_id);
                 items.push(
-                    StandardItem {
-                        label: String::from("No blocked USB devices"),
-                        enabled: false,
-                        ..StandardItem::default()
+                    SubMenu {
+                        label,
+                        submenu: vec![
+                            StandardItem {
+                                label: String::from("Allow for 15 minutes"),
+                                activate: Box::new(move |this: &mut Self| {
+                                    let _ = this.cmd_tx.send(
+                                        DaemonCommand::SetTemporaryOverride {
+                                            hash: hash_15.clone(),
+                                            action: Action::Allow,
+                                            ttl_secs: 900,
+                                            reason: String::from("tray-15m"),
+                                        },
+                                    );
+                                }),
+                                ..StandardItem::default()
+                            }
+                            .into(),
+                            StandardItem {
+                                label: String::from("Allow for 1 hour"),
+                                activate: Box::new(move |this: &mut Self| {
+                                    let _ = this.cmd_tx.send(
+                                        DaemonCommand::SetTemporaryOverride {
+                                            hash: hash_60.clone(),
+                                            action: Action::Allow,
+                                            ttl_secs: 3600,
+                                            reason: String::from("tray-1h"),
+                                        },
+                                    );
+                                }),
+                                ..StandardItem::default()
+                            }
+                            .into(),
+                            StandardItem {
+                                label: String::from("Allow for 24 hours"),
+                                activate: Box::new(move |this: &mut Self| {
+                                    let _ = this.cmd_tx.send(
+                                        DaemonCommand::SetTemporaryOverride {
+                                            hash: hash_24.clone(),
+                                            action: Action::Allow,
+                                            ttl_secs: 86_400,
+                                            reason: String::from("tray-24h"),
+                                        },
+                                    );
+                                }),
+                                ..StandardItem::default()
+                            }
+                            .into(),
+                            StandardItem {
+                                label: String::from("Allow permanently"),
+                                activate: Box::new(move |this: &mut Self| {
+                                    let _ = this.cmd_tx.send(
+                                        DaemonCommand::AllowDevicePermanently {
+                                            hash: hash_perm.clone(),
+                                            include_port: false,
+                                        },
+                                    );
+                                }),
+                                ..StandardItem::default()
+                            }
+                            .into(),
+                            StandardItem {
+                                label: String::from("Reject device"),
+                                activate: Box::new(move |this: &mut Self| {
+                                    let _ = this.cmd_tx.send(
+                                        DaemonCommand::SetTemporaryOverride {
+                                            hash: hash_rej.clone(),
+                                            action: Action::Reject,
+                                            ttl_secs: 3600,
+                                            reason: String::from("tray-reject"),
+                                        },
+                                    );
+                                }),
+                                ..StandardItem::default()
+                            }
+                            .into(),
+                        ],
+                        ..SubMenu::default()
                     }
                     .into(),
                 );
-            } else {
-                for dev in blocked {
-                    let hash_15 = dev.hash.clone();
-                    let hash_60 = dev.hash.clone();
-                    let hash_perm = dev.hash.clone();
-                    let hash_rej = dev.hash.clone();
-                    let label = format!("Blocked: {} ({})", dev.display_name(), dev.device_id);
-                    items.push(
-                        SubMenu {
-                            label,
-                            submenu: vec![
-                                StandardItem {
-                                    label: String::from("Allow for 15 minutes"),
-                                    activate: Box::new(move |this: &mut Self| {
-                                        let _ = this.cmd_tx.send(
-                                            DaemonCommand::SetTemporaryOverride {
-                                                hash: hash_15.clone(),
-                                                action: Action::Allow,
-                                                ttl_secs: 900,
-                                                reason: String::from("tray-15m"),
-                                            },
-                                        );
-                                    }),
-                                    ..StandardItem::default()
-                                }
-                                .into(),
-                                StandardItem {
-                                    label: String::from("Allow for 1 hour"),
-                                    activate: Box::new(move |this: &mut Self| {
-                                        let _ = this.cmd_tx.send(
-                                            DaemonCommand::SetTemporaryOverride {
-                                                hash: hash_60.clone(),
-                                                action: Action::Allow,
-                                                ttl_secs: 3600,
-                                                reason: String::from("tray-1h"),
-                                            },
-                                        );
-                                    }),
-                                    ..StandardItem::default()
-                                }
-                                .into(),
-                                StandardItem {
-                                    label: String::from("Allow permanently"),
-                                    activate: Box::new(move |this: &mut Self| {
-                                        let _ = this.cmd_tx.send(
-                                            DaemonCommand::AllowDevicePermanently {
-                                                hash: hash_perm.clone(),
-                                                include_port: false,
-                                            },
-                                        );
-                                    }),
-                                    ..StandardItem::default()
-                                }
-                                .into(),
-                                StandardItem {
-                                    label: String::from("Reject device"),
-                                    activate: Box::new(move |this: &mut Self| {
-                                        let _ = this.cmd_tx.send(
-                                            DaemonCommand::SetTemporaryOverride {
-                                                hash: hash_rej.clone(),
-                                                action: Action::Reject,
-                                                ttl_secs: 3600,
-                                                reason: String::from("tray-reject"),
-                                            },
-                                        );
-                                    }),
-                                    ..StandardItem::default()
-                                }
-                                .into(),
-                            ],
-                            ..SubMenu::default()
-                        }
-                        .into(),
-                    );
-                }
             }
+        }
+
+        if !allowed.is_empty() {
+            let mut allowed_sub: Vec<MenuItem<Self>> = Vec::with_capacity(allowed.len());
+            for dev in allowed {
+                let hash_perm = dev.hash.clone();
+                let hash_blk = dev.hash.clone();
+                let hash_rej = dev.hash.clone();
+                allowed_sub.push(
+                    SubMenu {
+                        label: format!("{} ({})", dev.display_name(), dev.device_id),
+                        submenu: vec![
+                            StandardItem {
+                                label: String::from("Allow permanently"),
+                                activate: Box::new(move |this: &mut Self| {
+                                    let _ = this.cmd_tx.send(
+                                        DaemonCommand::AllowDevicePermanently {
+                                            hash: hash_perm.clone(),
+                                            include_port: false,
+                                        },
+                                    );
+                                }),
+                                ..StandardItem::default()
+                            }
+                            .into(),
+                            StandardItem {
+                                label: String::from("Block for 1 hour"),
+                                activate: Box::new(move |this: &mut Self| {
+                                    let _ = this.cmd_tx.send(
+                                        DaemonCommand::SetTemporaryOverride {
+                                            hash: hash_blk.clone(),
+                                            action: Action::Block,
+                                            ttl_secs: 3600,
+                                            reason: String::from("tray-block"),
+                                        },
+                                    );
+                                }),
+                                ..StandardItem::default()
+                            }
+                            .into(),
+                            StandardItem {
+                                label: String::from("Reject device"),
+                                activate: Box::new(move |this: &mut Self| {
+                                    let _ = this.cmd_tx.send(
+                                        DaemonCommand::SetTemporaryOverride {
+                                            hash: hash_rej.clone(),
+                                            action: Action::Reject,
+                                            ttl_secs: 3600,
+                                            reason: String::from("tray-reject"),
+                                        },
+                                    );
+                                }),
+                                ..StandardItem::default()
+                            }
+                            .into(),
+                        ],
+                        ..SubMenu::default()
+                    }
+                    .into(),
+                );
+            }
+            items.push(
+                SubMenu {
+                    label: format!("Allowed Devices ({})", allowed_sub.len()),
+                    submenu: allowed_sub,
+                    ..SubMenu::default()
+                }
+                .into(),
+            );
+        }
 
             items.push(MenuItem::Separator);
             items.push(

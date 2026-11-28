@@ -1,6 +1,7 @@
 //! Background daemon client supporting both D-Bus (`org.usbguardrs1` + Polkit)
 //! and Varlink Unix sockets (`org.usbguardrs.Manager`).
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -344,34 +345,71 @@ fn run_dbus_worker(
             }
         };
 
-        // Initial refresh
-        emit_dbus_refresh(&conn, false, &ev_tx, wake_ui.as_ref()).await;
+        // Optional session bus connection for Freedesktop desktop notifications on new blocked devices.
+        let notify_conn = Connection::session().await.ok();
+        let mut seen_blocked: HashSet<String> = HashSet::new();
 
-        let mut tick = tokio::time::interval(Duration::from_secs(3));
+        // Initial refresh
+        emit_dbus_refresh(
+            &conn,
+            notify_conn.as_ref(),
+            &mut seen_blocked,
+            false,
+            &ev_tx,
+            wake_ui.as_ref(),
+        )
+        .await;
+
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
         loop {
-            // Drain any pending UI commands without blocking the tick
             while let Ok(cmd) = cmd_rx.try_recv() {
-                handle_dbus_cmd(&conn, cmd, &ev_tx, wake_ui.as_ref()).await;
+                handle_dbus_cmd(
+                    &conn,
+                    notify_conn.as_ref(),
+                    &mut seen_blocked,
+                    cmd,
+                    &ev_tx,
+                    wake_ui.as_ref(),
+                )
+                .await;
             }
 
             tick.tick().await;
             while let Ok(cmd) = cmd_rx.try_recv() {
-                handle_dbus_cmd(&conn, cmd, &ev_tx, wake_ui.as_ref()).await;
+                handle_dbus_cmd(
+                    &conn,
+                    notify_conn.as_ref(),
+                    &mut seen_blocked,
+                    cmd,
+                    &ev_tx,
+                    wake_ui.as_ref(),
+                )
+                .await;
             }
-            emit_dbus_refresh(&conn, false, &ev_tx, wake_ui.as_ref()).await;
+            emit_dbus_refresh(
+                &conn,
+                notify_conn.as_ref(),
+                &mut seen_blocked,
+                false,
+                &ev_tx,
+                wake_ui.as_ref(),
+            )
+            .await;
         }
     });
 }
 
 async fn handle_dbus_cmd(
     conn: &Connection,
+    notify_conn: Option<&Connection>,
+    seen_blocked: &mut HashSet<String>,
     cmd: DaemonCommand,
     ev_tx: &Sender<DaemonEvent>,
     wake_ui: &(dyn Fn() + Send + Sync),
 ) {
     match cmd {
         DaemonCommand::Refresh => {
-            emit_dbus_refresh(conn, true, ev_tx, wake_ui).await;
+            emit_dbus_refresh(conn, notify_conn, seen_blocked, true, ev_tx, wake_ui).await;
         }
         DaemonCommand::SetTemporaryOverride {
             hash,
@@ -395,7 +433,7 @@ async fn handle_dbus_cmd(
                     let _ = ev_tx.send(DaemonEvent::ActionOk(format!(
                         "Applied temporary {act_str} override ({ttl_secs}s)"
                     )));
-                    emit_dbus_refresh(conn, false, ev_tx, wake_ui).await;
+                    emit_dbus_refresh(conn, notify_conn, seen_blocked, false, ev_tx, wake_ui).await;
                 }
                 Err(e) => {
                     let _ = ev_tx.send(DaemonEvent::Error(e));
@@ -415,7 +453,7 @@ async fn handle_dbus_cmd(
                     let _ = ev_tx.send(DaemonEvent::ActionOk(format!(
                         "Added permanent rule '{rule_id}'"
                     )));
-                    emit_dbus_refresh(conn, true, ev_tx, wake_ui).await;
+                    emit_dbus_refresh(conn, notify_conn, seen_blocked, true, ev_tx, wake_ui).await;
                 }
                 Err(e) => {
                     let _ = ev_tx.send(DaemonEvent::Error(e));
@@ -431,7 +469,7 @@ async fn handle_dbus_cmd(
                     let _ = ev_tx.send(DaemonEvent::ActionOk(format!(
                         "Reloaded policy ({count} rule(s))"
                     )));
-                    emit_dbus_refresh(conn, true, ev_tx, wake_ui).await;
+                    emit_dbus_refresh(conn, notify_conn, seen_blocked, true, ev_tx, wake_ui).await;
                 }
                 Err(e) => {
                     let _ = ev_tx.send(DaemonEvent::Error(e));
@@ -444,6 +482,8 @@ async fn handle_dbus_cmd(
 
 async fn emit_dbus_refresh(
     conn: &Connection,
+    notify_conn: Option<&Connection>,
+    seen_blocked: &mut HashSet<String>,
     include_rules: bool,
     ev_tx: &Sender<DaemonEvent>,
     wake_ui: &(dyn Fn() + Send + Sync),
@@ -485,6 +525,21 @@ async fn emit_dbus_refresh(
         }
     };
 
+    // Emit a desktop notification for any newly blocked USB device.
+    let current_blocked: HashSet<String> = devices
+        .iter()
+        .filter(|d| !d.is_controller && !d.authorized)
+        .map(|d| d.hash.clone())
+        .collect();
+    if let Some(sconn) = notify_conn {
+        for dev in devices.iter().filter(|d| !d.is_controller && !d.authorized) {
+            if !seen_blocked.contains(&dev.hash) {
+                notify_blocked_device(sconn, dev).await;
+            }
+        }
+    }
+    *seen_blocked = current_blocked;
+
     // Only fetch rules without prompting Polkit on background ticks; on explicit refresh allow interactive auth if needed.
     let rules = if include_rules {
         proxy
@@ -499,6 +554,42 @@ async fn emit_dbus_refresh(
 
     let _ = ev_tx.send(DaemonEvent::Snapshot { devices, rules });
     wake_ui();
+}
+
+async fn notify_blocked_device(session_conn: &Connection, dev: &DeviceInfo) {
+    let Ok(builder) = Builder::<zbus::Proxy<'_>>::new(session_conn)
+        .destination("org.freedesktop.Notifications")
+        .and_then(|b| b.path("/org/freedesktop/Notifications"))
+        .and_then(|b| b.interface("org.freedesktop.Notifications"))
+    else {
+        return;
+    };
+    let Ok(proxy) = builder.build().await else {
+        return;
+    };
+    let summary = format!("USB device blocked: {}", dev.display_name());
+    let body = format!(
+        "ID {} on port {}. Open usbguard-rs in the menubar to allow temporarily or permanently.",
+        dev.device_id, dev.port
+    );
+    let actions: Vec<&str> = Vec::new();
+    let hints: std::collections::HashMap<&str, zbus::zvariant::Value<'_>> =
+        std::collections::HashMap::new();
+    let _ = proxy
+        .call::<_, _, u32>(
+            "Notify",
+            &(
+                "usbguard-rs",
+                0u32,
+                "security-medium",
+                summary.as_str(),
+                body.as_str(),
+                actions,
+                hints,
+                8000i32,
+            ),
+        )
+        .await;
 }
 
 async fn dbus_call_interactive<B, R>(
