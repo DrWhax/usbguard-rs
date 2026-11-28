@@ -1,10 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=USBGuard Menubar
+Name=USBGuard
 Comment=Approve or block USB devices managed by usbguard-rs
-Exec=/usr/bin/usbguard-tray --start-hidden
+Exec=/usr/bin/usbguard-tray --popup
 Icon=security-high
 Terminal=false
 Categories=System;Security;
 StartupNotify=false
-X-GNOME-Autostart-enabled=true

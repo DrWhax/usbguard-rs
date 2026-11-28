@@ -90,7 +90,7 @@ This build enables `--desktop` (D-Bus, asynchronous Polkit, asynchronous Varlink
    ```bash
    sudo install -Dm755 target/release/usbguard-tray /usr/bin/usbguard-tray
    sudo install -Dm644 packaging/usbguard-tray.service /usr/lib/systemd/user/usbguard-tray.service
-   sudo install -Dm644 packaging/usbguard-tray.desktop /etc/xdg/autostart/usbguard-tray.desktop
+   sudo install -Dm644 packaging/usbguard-tray.desktop /usr/share/applications/usbguard-tray.desktop
    sudo install -Dm644 packaging/org.usbguardrs1.conf /usr/share/dbus-1/system.d/org.usbguardrs1.conf
    sudo install -Dm644 packaging/org.usbguardrs1.policy /usr/share/polkit-1/actions/org.usbguardrs1.policy
    ```
@@ -156,7 +156,7 @@ The package installs:
 - `/usr/lib/systemd/system/usbguard-rs.service`
 - `/usr/lib/systemd/system/usbguard-rs-desktop.service`
 - `/usr/lib/systemd/user/usbguard-tray.service`
-- `/etc/xdg/autostart/usbguard-tray.desktop`
+- `/usr/share/applications/usbguard-tray.desktop`
 - `/usr/share/dbus-1/system.d/org.usbguardrs1.conf`
 - `/usr/share/polkit-1/actions/org.usbguardrs1.policy`
 - `/usr/share/doc/usbguard-rs/niri-usbguard-rs.kdl`

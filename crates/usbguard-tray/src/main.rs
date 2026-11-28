@@ -138,11 +138,32 @@ fn run_egui_window(transport: &DaemonTransport, wm: WindowManager, popup_only: b
 /// active with zero GPU/Wayland surface overhead, and spawns `usbguard-tray --popup`
 /// on demand when clicked (ideal for Niri, Hyprland, Sway, Waybar, and KDE).
 fn run_tray_host_linux(transport: &DaemonTransport, wm: WindowManager) -> ExitCode {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixListener};
     use std::process::{Child, Command};
     use std::time::Duration;
 
     use crate::client::DaemonEvent;
     use crate::wm::try_focus_existing_popup;
+
+    // Single-instance guard using a kernel-managed Linux abstract socket (auto-cleaned on exit).
+    let lock_name = format!(
+        "org.usbguardrs.tray.{}",
+        env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| String::from("user"))
+    );
+    let _instance_lock = match SocketAddr::from_abstract_name(lock_name.as_bytes())
+        .and_then(|addr| UnixListener::bind_addr(&addr))
+    {
+        Ok(listener) => listener,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            eprintln!("usbguard-tray is already running in this session; exiting duplicate instance");
+            return ExitCode::SUCCESS;
+        }
+        Err(_) => {
+            // Non-fatal if abstract sockets are restricted; continue normally.
+            return run_egui_window(transport, wm, false);
+        }
+    };
 
     let (cmd_tx, ev_rx) = spawn_daemon_worker(transport.clone(), Box::new(|| {}));
     let (ui_tx, ui_rx) = mpsc::channel::<UiCommand>();
