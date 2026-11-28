@@ -1,18 +1,6 @@
 # usbguard-rs
 
-A security-first, single-threaded, level-triggered Linux USB authorization daemon and CLI written in Rust.
-
-## Key Design Properties
-- **Pure `#![forbid(unsafe_code)]` decision core** (`crates/usbguard-core`): strict binary USB descriptor parser, domain-separated length-prefixed SHA-256 fingerprinting, bipartite `exact` and non-empty `subset` interface matching, per-interface authorization decisions, strict v1 TOML policy parser + renderer, USB HID 1.11 report descriptor analyzer, Varlink codec, and injection-safe JSON audit records.
-- **Level-triggered reconciliation** (`crates/usbguard-daemon`): `/sys/bus/usb/devices` is the single source of truth; `NETLINK_KOBJECT_UEVENT` (`nl_groups=1, nl_pid=0, SCM_CREDENTIALS`, classic BPF kernel filter) acts purely as a wakeup trigger with automatic `ENOBUFS` self-healing.
-- **Separate in-memory TTL overrides**: temporary approvals never mutate or persist into policy files and automatically expire.
-- **Dual control plane**:
-  - `--headless`: minimal synchronous `poll()` loop over `netlink_fd` + `signalfd` (`SIGHUP` reload).
-  - `--varlink <sock>`: Varlink Unix socket authenticated by kernel `SO_PEERCRED` + `SO_PEERGROUPS`.
-  - `--desktop` (`--features desktop`): single-threaded Tokio runtime hosting pure-Rust `zbus` D-Bus (`org.usbguardrs1`) with bounded async Polkit authorization (30s timeout + per-UID in-flight cap) alongside non-blocking async Varlink.
-- **Structured audit logging** (`crates/usbguard-sysfs/src/journald.rs`): native `systemd-journald` datagram socket client (`/run/systemd/journal/socket`) with binary length-prefixed framing and stdout JSON fallback.
-- **TOCTOU-free policy loading** (`crates/usbguard-sysfs/src/policy_fs.rs`): `O_NOFOLLOW | O_CLOEXEC` + `fstat` (`uid == 0`, strict `0600`/`0400`) and atomic `0600` temp-file + `sync_all` + `rename` saves.
-- **Defense-in-depth HID-BPF guard** (`bpf/hid_keyboard_guard.bpf.c`): Linux 6.3+ `fmod_ret/hid_bpf_rdesc_fixup` program that neutralizes hidden Keyboard Usage Pages (`0x05 0x07`) inside HID report descriptors.
+A security-first, single-threaded, level-triggered Linux USB authorization daemon, GUI and CLI written in Rust.
 
 ## CLI Usage
 ```bash
@@ -62,4 +50,4 @@ See [docs/README.md](docs/README.md) for full documentation in Simplified Techni
 - [Security Model](docs/security.md)
 
 ## Packaging
-See `packaging/` for `usbguard-rs.service`, `org.usbguardrs1.conf`, `org.usbguardrs1.policy`, `policy.toml.example`, and an Arch/CachyOS `PKGBUILD`.
+See `packaging/` for `usbguard-rs.service`, `org.usbguardrs1.conf`, `org.usbguardrs1.policy`, `policy.toml.example`, and an Arch `PKGBUILD`.
