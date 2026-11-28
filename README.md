@@ -53,5 +53,13 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cd fuzz && cargo +nightly fuzz run fuzz_descriptors
 ```
 
+## Documentation
+See [docs/README.md](docs/README.md) for full documentation in Simplified Technical English:
+- [Architecture](docs/architecture.md)
+- [Installation](docs/installation.md)
+- [Policy Reference](docs/policy.md)
+- [Operations Guide](docs/operations.md)
+- [Security Model](docs/security.md)
+
 ## Packaging
 See `packaging/` for `usbguard-rs.service`, `org.usbguardrs1.conf`, `org.usbguardrs1.policy`, `policy.toml.example`, and an Arch/CachyOS `PKGBUILD`.
