@@ -8,6 +8,7 @@ url='https://github.com/example/usbguard-rs'
 license=('GPL-2.0-or-later')
 depends=('systemd-libs' 'polkit' 'dbus')
 makedepends=('cargo' 'rust')
+conflicts=('usbguard')
 backup=('etc/usbguard-rs/policy.toml')
 
 build() {
