@@ -132,7 +132,7 @@ window-rule {
 }
 ```
 
-## Install on Arch Linux or CachyOS
+## Install on Arch Linux or derivatives
 
 The repository includes a package script at `packaging/PKGBUILD`.
 
