@@ -99,12 +99,25 @@ impl<B: SysFsBackend> Reconciler<B> {
     /// Scans all attached USB devices from sysfs and converges them to the policy.
     /// Safe to call at startup and after any netlink `ENOBUFS` overflow.
     pub fn reconcile_all(&mut self, mode: ReconcileMode, now: Instant) -> Result<(), SysFsError> {
-        self.overrides.prune_expired(now);
+        let _ = self.overrides.prune_expired(now);
         let paths = self.backend.list_device_paths()?;
         for path in paths {
             self.reconcile_device(&path, mode, now)?;
         }
         Ok(())
+    }
+
+    /// Zero-I/O check called by periodic timers: reconciles ONLY if at least one
+    /// temporary override actually expired since the last check.
+    pub fn expire_overrides_if_needed(&mut self, now: Instant) -> Result<bool, SysFsError> {
+        if self.overrides.is_empty() {
+            return Ok(false);
+        }
+        if self.overrides.prune_expired(now) {
+            self.reconcile_all(ReconcileMode::Runtime, now)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Reconciles a single sysfs device path. Fails closed (`reject_raw_path`) if

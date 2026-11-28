@@ -2,10 +2,12 @@
 
 //! Deterministic property-based security invariant tests for `usbguard-core`.
 
-use usbguard_core::config::parse_policy_toml;
+use usbguard_core::config::{parse_policy_toml, render_policy_toml};
+use usbguard_core::hid::inspect_report_descriptor;
 use usbguard_core::policy::{InterfaceMatcher, bipartite_exact_match};
 use usbguard_core::uevent::parse_netlink_uevent;
 use usbguard_core::usb::{InterfacePattern, UsbInterfaceClass, parse_descriptors};
+use usbguard_core::varlink::parse_request;
 
 struct XorShift64(u64);
 
@@ -124,7 +126,18 @@ fn fuzz_parsers_never_panic_on_random_inputs() {
         }
         let _ = parse_descriptors(&bytes);
         let _ = parse_netlink_uevent(&bytes);
+        let _ = inspect_report_descriptor(&bytes);
+        let _ = parse_request(&bytes);
         let text = String::from_utf8_lossy(&bytes);
         let _ = parse_policy_toml(&text);
     }
+}
+
+#[test]
+fn rendered_example_policy_roundtrips_losslessly() {
+    let example = include_str!("../../../packaging/policy.toml.example");
+    let p1 = parse_policy_toml(example).unwrap();
+    let rendered = render_policy_toml(&p1);
+    let p2 = parse_policy_toml(&rendered).unwrap();
+    assert_eq!(p1, p2);
 }

@@ -251,8 +251,12 @@ fn read_nul_framed(stream: &mut UnixStream) -> Result<Vec<u8>, String> {
     }
 }
 
-/// Runs an asynchronous Varlink Unix domain socket server on the single-threaded Tokio runtime,
-/// sharing `reconciler` cleanly with the D-Bus service.
+/// Runs a truly non-blocking asynchronous Varlink Unix domain socket server on the
+/// single-threaded Tokio runtime, sharing `reconciler` cleanly with the D-Bus service.
+///
+/// Each accepted client gets an independent async task with a 5-second I/O timeout,
+/// 64 KiB frame cap, and global cap of 64 concurrent connections so slow clients can
+/// never stall USB reconciliation or exhaust FDs.
 #[cfg(feature = "desktop")]
 pub async fn run_async_varlink<B: SysFsBackend + Send + 'static>(
     socket_path: &Path,
@@ -261,30 +265,105 @@ pub async fn run_async_varlink<B: SysFsBackend + Send + 'static>(
     policy_path: std::path::PathBuf,
     load_opts: PolicyLoadOptions,
 ) -> Result<(), std::io::Error> {
+    use std::os::fd::AsRawFd;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use usbguard_sysfs::peer_cred::get_peer_credentials_fd;
+
+    const MAX_CONCURRENT_CLIENTS: usize = 64;
+    let active = Arc::new(AtomicUsize::new(0));
+
     let std_listener = bind_varlink_socket(socket_path)?;
     std_listener.set_nonblocking(true)?;
     let listener = tokio::net::UnixListener::from_std(std_listener)?;
 
     loop {
-        let (stream, _) = listener.accept().await?;
-        let std_stream = stream.into_std()?;
-        std_stream.set_nonblocking(false)?;
-        let reconciler = std::sync::Arc::clone(&reconciler);
+        let (mut stream, _) = listener.accept().await?;
+        if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CLIENTS {
+            active.fetch_sub(1, Ordering::AcqRel);
+            let resp = encode_error_response("org.usbguardrs.Busy", "too many concurrent clients");
+            let _ = tokio::time::timeout(Duration::from_secs(1), stream.write_all(&resp)).await;
+            continue;
+        }
+
+        let reconciler = Arc::clone(&reconciler);
+        let active_cl = Arc::clone(&active);
         let acl = acl.clone();
         let policy_path = policy_path.clone();
 
-        // Short-lived per-connection handler with 5s I/O timeout and 64 KiB cap.
-        let mut std_stream = std_stream;
-        if let Ok(mut guard) = reconciler.lock() {
-            let _ = handle_varlink_stream(
-                &mut std_stream,
-                &mut guard,
-                &acl,
-                &policy_path,
-                load_opts,
-                Instant::now(),
-            );
-        }
+        tokio::task::spawn(async move {
+            let io_result = tokio::time::timeout(Duration::from_secs(5), async {
+                let creds = match get_peer_credentials_fd(stream.as_raw_fd()) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let resp = encode_error_response("org.usbguardrs.AuthError", &e.to_string());
+                        let _ = stream.write_all(&resp).await;
+                        return;
+                    }
+                };
+
+                let mut buf = Vec::with_capacity(256);
+                let mut byte = [0u8; 1];
+                loop {
+                    match stream.read(&mut byte).await {
+                        Ok(0) => {
+                            let resp = encode_error_response(
+                                "org.varlink.service.InvalidParameter",
+                                "unexpected EOF before NUL terminator",
+                            );
+                            let _ = stream.write_all(&resp).await;
+                            return;
+                        }
+                        Ok(_) if byte[0] == 0 => break,
+                        Ok(_) => {
+                            if buf.len() >= MAX_VARLINK_MESSAGE_BYTES {
+                                let resp = encode_error_response(
+                                    "org.varlink.service.InvalidParameter",
+                                    "Varlink message exceeded 64 KiB limit",
+                                );
+                                let _ = stream.write_all(&resp).await;
+                                return;
+                            }
+                            buf.push(byte[0]);
+                        }
+                        Err(_) => return,
+                    }
+                }
+
+                let method = match parse_request(&buf) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let resp = encode_error_response(
+                            "org.varlink.service.InvalidParameter",
+                            &e.to_string(),
+                        );
+                        let _ = stream.write_all(&resp).await;
+                        return;
+                    }
+                };
+
+                let resp = if let Ok(mut guard) = reconciler.lock() {
+                    dispatch_varlink(
+                        &method,
+                        &creds,
+                        &mut guard,
+                        &acl,
+                        &policy_path,
+                        load_opts,
+                        Instant::now(),
+                    )
+                } else {
+                    encode_error_response("org.usbguardrs.InternalError", "state lock poisoned")
+                };
+
+                let _ = stream.write_all(&resp).await;
+                let _ = stream.flush().await;
+            })
+            .await;
+            let _ = io_result;
+            active_cl.fetch_sub(1, Ordering::AcqRel);
+        });
     }
 }
 

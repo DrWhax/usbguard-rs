@@ -16,6 +16,7 @@ pub mod config;
 pub mod decision;
 pub mod device;
 pub mod hash;
+pub mod hid;
 pub mod policy;
 pub mod uevent;
 pub mod usb;

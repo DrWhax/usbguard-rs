@@ -14,7 +14,7 @@
 use std::ffi::c_int;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
@@ -39,9 +39,24 @@ const NETLINK_KOBJECT_UEVENT: c_int = 15;
 const SOL_SOCKET: c_int = 1;
 const SO_RCVBUF: c_int = 8;
 const SO_PASSCRED: c_int = 16;
+const SO_ATTACH_FILTER: c_int = 26;
 const SO_RCVBUFFORCE: c_int = 33;
 const SCM_CREDENTIALS: c_int = 2;
 const MSG_DONTWAIT: c_int = 0x40;
+
+#[repr(C)]
+struct SockFilter {
+    code: u16,
+    jt: u8,
+    jf: u8,
+    k: u32,
+}
+
+#[repr(C)]
+struct SockFprog {
+    len: u16,
+    filter: *const SockFilter,
+}
 
 const EAGAIN: c_int = 11;
 const ENOBUFS: c_int = 105;
@@ -385,25 +400,102 @@ impl SysFsBackend for LinuxSysFs {
     }
 }
 
-/// Hardened Linux `NETLINK_KOBJECT_UEVENT` + `signalfd` event monitor for headless mode.
-pub struct LinuxEventLoop {
-    netlink_fd: OwnedFd,
-    signal_fd: OwnedFd,
+/// Standalone hardened `NETLINK_KOBJECT_UEVENT` socket usable from both sync `poll()`
+/// and Tokio `AsyncFd` in desktop mode.
+pub struct LinuxUEventSocket {
+    fd: OwnedFd,
 }
 
-impl LinuxEventLoop {
-    /// Opens `NETLINK_KOBJECT_UEVENT` (`nl_groups = 1, nl_pid = 0`, `SO_PASSCRED`, `SO_RCVBUF`)
-    /// and blocks `SIGHUP`/`SIGINT`/`SIGTERM` into a `signalfd`.
-    pub fn new() -> Result<Self, SysFsError> {
-        let netlink_fd = open_uevent_socket()?;
-        let signal_fd = open_signalfd()?;
+impl LinuxUEventSocket {
+    pub fn open() -> Result<Self, SysFsError> {
         Ok(Self {
-            netlink_fd,
-            signal_fd,
+            fd: open_uevent_socket()?,
         })
     }
 
-    /// Blocks in `poll()` until a verified kernel USB uevent, `ENOBUFS` overflow, or signal arrives.
+    /// Non-blocking receive of one verified kernel USB uevent (or `Overflow` on `ENOBUFS`).
+    pub fn try_recv(&self) -> Result<Option<UEventWakeup>, SysFsError> {
+        recv_verified_uevent(self.fd.as_raw_fd())
+    }
+}
+
+impl AsFd for LinuxUEventSocket {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
+impl AsRawFd for LinuxUEventSocket {
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+}
+
+/// Safe Tokio `AsyncFd` wrapper around [`LinuxUEventSocket`].
+///
+/// Encapsulates Tokio 1.54+'s `unsafe fn AsyncFd::register_with_interest` right next to the
+/// `OwnedFd` owner so `usbguard-daemon` stays `#![forbid(unsafe_code)]`.
+#[cfg(feature = "async-uevent")]
+pub struct AsyncLinuxUEventSocket {
+    inner: tokio::io::unix::AsyncFd<LinuxUEventSocket>,
+}
+
+#[cfg(feature = "async-uevent")]
+impl AsyncLinuxUEventSocket {
+    /// Opens a hardened netlink uevent socket and registers it with Tokio for read readiness.
+    pub fn open() -> Result<Self, SysFsError> {
+        let sock = LinuxUEventSocket::open()?;
+        // SAFETY: `sock` owns an immutable `OwnedFd` created by `socket()` that remains open
+        // and returns the exact same file descriptor for the entire lifetime of `AsyncFd`.
+        let inner = unsafe {
+            tokio::io::unix::AsyncFd::register_with_interest(sock, tokio::io::Interest::READABLE)
+        }
+        .map_err(|e| SysFsError::Io(e.to_string()))?;
+        Ok(Self { inner })
+    }
+
+    /// Awaits the next verified kernel USB uevent (or `Overflow` on `ENOBUFS`).
+    pub async fn next_wakeup(&self) -> Result<UEventWakeup, SysFsError> {
+        loop {
+            let mut guard = self
+                .inner
+                .readable()
+                .await
+                .map_err(|e| SysFsError::Io(e.to_string()))?;
+            match guard.get_inner().try_recv() {
+                Ok(Some(ev)) => return Ok(ev),
+                Ok(None) => guard.clear_ready(),
+                Err(e) => {
+                    guard.clear_ready();
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+/// Hardened Linux `NETLINK_KOBJECT_UEVENT` + `signalfd` (+ optional Varlink FD) event monitor.
+pub struct LinuxEventLoop {
+    uevent_sock: LinuxUEventSocket,
+    signal_fd: OwnedFd,
+    varlink_fd: Option<RawFd>,
+}
+
+impl LinuxEventLoop {
+    /// Opens `NETLINK_KOBJECT_UEVENT` (`nl_groups = 1, nl_pid = 0`, `SO_PASSCRED`, `SO_ATTACH_FILTER`,
+    /// `SO_RCVBUF`) and blocks `SIGHUP`/`SIGINT`/`SIGTERM` into a `signalfd`.
+    pub fn new(varlink_fd: Option<RawFd>) -> Result<Self, SysFsError> {
+        let uevent_sock = LinuxUEventSocket::open()?;
+        let signal_fd = open_signalfd()?;
+        Ok(Self {
+            uevent_sock,
+            signal_fd,
+            varlink_fd,
+        })
+    }
+
+    /// Blocks in `poll()` (with 2s timeout for TTL override expiry) until a verified kernel
+    /// USB uevent, `ENOBUFS` overflow, Varlink connection, signal, or tick arrives.
     pub fn next_wakeup(&self) -> Result<UEventWakeup, SysFsError> {
         loop {
             let mut fds = [
@@ -413,20 +505,29 @@ impl LinuxEventLoop {
                     revents: 0,
                 },
                 PollFd {
-                    fd: self.netlink_fd.as_raw_fd(),
+                    fd: self.uevent_sock.as_raw_fd(),
+                    events: POLLIN,
+                    revents: 0,
+                },
+                PollFd {
+                    fd: self.varlink_fd.unwrap_or(-1),
                     events: POLLIN,
                     revents: 0,
                 },
             ];
+            let nfds = if self.varlink_fd.is_some() { 3 } else { 2 };
 
-            // SAFETY: `fds` is a valid stack array of 2 `PollFd` structs.
-            let rc = unsafe { poll(fds.as_mut_ptr(), fds.len(), -1) };
+            // SAFETY: `fds` has at least `nfds` valid `PollFd` entries.
+            let rc = unsafe { poll(fds.as_mut_ptr(), nfds, 2000) };
             if rc < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.raw_os_error() == Some(EINTR) {
                     continue;
                 }
                 return Err(SysFsError::Io(format!("poll failed: {err}")));
+            }
+            if rc == 0 {
+                return Ok(UEventWakeup::Tick);
             }
 
             if (fds[0].revents & POLLIN) != 0
@@ -436,9 +537,13 @@ impl LinuxEventLoop {
             }
 
             if (fds[1].revents & POLLIN) != 0
-                && let Some(ev) = recv_verified_uevent(self.netlink_fd.as_raw_fd())?
+                && let Some(ev) = self.uevent_sock.try_recv()?
             {
                 return Ok(ev);
+            }
+
+            if nfds == 3 && (fds[2].revents & POLLIN) != 0 {
+                return Ok(UEventWakeup::VarlinkReady);
             }
         }
     }
@@ -452,6 +557,63 @@ pub fn sd_notify_ready() {
     if let Ok(sock) = UnixDatagram::unbound() {
         let _ = sock.send_to(b"READY=1", addr);
     }
+}
+
+/// Attaches an in-kernel classic BPF filter to reject tiny (< 16 bytes), `"libudev"`-prefixed,
+/// or non-ASCII-lowercase datagrams before they consume netlink receive queue space.
+fn attach_uevent_bpf(fd: RawFd) -> Result<(), SysFsError> {
+    // Classic BPF opcodes (Linux <linux/filter.h>):
+    const BPF_LD_W_LEN: u16 = 0x80; // BPF_LD | BPF_W | BPF_LEN
+    const BPF_LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
+    const BPF_LD_B_ABS: u16 = 0x30; // BPF_LD | BPF_B | BPF_ABS
+    const BPF_JMP_JEQ_K: u16 = 0x15;
+    const BPF_JMP_JGE_K: u16 = 0x35;
+    const BPF_JMP_JGT_K: u16 = 0x25;
+    const BPF_RET_K: u16 = 0x06;
+
+    // Program:
+    // 0: A = skb->len
+    // 1: if A >= 16 goto 2 else drop (6)
+    // 2: A = word[0..4] (big-endian)
+    // 3: if A == "libu" (0x6c696275) drop (6) else goto 4
+    // 4: A = byte[0]
+    // 5: if A >= 'a' (0x61) goto 6 else drop (8)
+    // 6: if A >  'z' (0x7a) drop (8) else accept (7)
+    // 7: return 0xFFFF (accept up to 65535 bytes)
+    // 8: return 0 (drop)
+    let filter = [
+        SockFilter { code: BPF_LD_W_LEN, jt: 0, jf: 0, k: 0 },
+        SockFilter { code: BPF_JMP_JGE_K, jt: 0, jf: 6, k: 16 },
+        SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 },
+        SockFilter { code: BPF_JMP_JEQ_K, jt: 4, jf: 0, k: 0x6c69_6275 },
+        SockFilter { code: BPF_LD_B_ABS, jt: 0, jf: 0, k: 0 },
+        SockFilter { code: BPF_JMP_JGE_K, jt: 0, jf: 2, k: 0x61 },
+        SockFilter { code: BPF_JMP_JGT_K, jt: 1, jf: 0, k: 0x7a },
+        SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: 0x0000_FFFF },
+        SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: 0 },
+    ];
+    let prog = SockFprog {
+        len: filter.len() as u16,
+        filter: filter.as_ptr(),
+    };
+
+    // SAFETY: `prog` references valid static-layout `filter` array for the `setsockopt` call.
+    let rc = unsafe {
+        setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_ATTACH_FILTER,
+            (&raw const prog).cast(),
+            size_of::<SockFprog>() as u32,
+        )
+    };
+    if rc != 0 {
+        return Err(SysFsError::Io(format!(
+            "setsockopt(SO_ATTACH_FILTER) failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(())
 }
 
 fn open_uevent_socket() -> Result<OwnedFd, SysFsError> {
@@ -484,6 +646,9 @@ fn open_uevent_socket() -> Result<OwnedFd, SysFsError> {
                 std::io::Error::last_os_error()
             )));
         }
+
+        // Attach classic BPF pre-filter before binding to multicast group 1.
+        attach_uevent_bpf(owned.as_raw_fd())?;
 
         // Pass `c_int` (fixing C++ Finding 16 big-endian `size_t` bug); try SO_RCVBUFFORCE first.
         let rcvbuf: c_int = 1024 * 1024;
@@ -644,5 +809,18 @@ fn recv_verified_uevent(fd: RawFd) -> Result<Option<UEventWakeup>, SysFsError> {
     match parse_netlink_uevent(bytes) {
         Ok(ev) if ev.subsystem == "usb" => Ok(Some(UEventWakeup::Device(ev))),
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opens_netlink_uevent_socket_with_bpf_filter_and_passcred() {
+        let sock = LinuxUEventSocket::open().unwrap();
+        // Non-blocking recv on a freshly bound socket should immediately return Ok(None) (EAGAIN).
+        assert_eq!(sock.try_recv().unwrap(), None);
     }
 }

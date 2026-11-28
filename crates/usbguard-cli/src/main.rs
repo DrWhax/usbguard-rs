@@ -11,13 +11,17 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use usbguard_core::config::render_policy_toml;
 use usbguard_core::decision::decide;
 use usbguard_core::device::{ConnectType, DeviceSnapshot, InterfaceSnapshot};
 use usbguard_core::hash::{DeviceHash, compute_device_hash, compute_parent_path_hash};
-use usbguard_core::policy::Action;
-use usbguard_core::usb::{InterfacePattern, UsbDeviceId, UsbInterfaceClass, parse_descriptors};
+use usbguard_core::hid::inspect_report_descriptor;
+use usbguard_core::policy::{Action, InterfaceMatcher, Policy, PolicyDefaults, PolicyRule};
+use usbguard_core::usb::{
+    DeviceIdPattern, InterfacePattern, UsbDeviceId, UsbInterfaceClass, parse_descriptors,
+};
 use usbguard_core::varlink::{MAX_VARLINK_MESSAGE_BYTES, VarlinkMethod, encode_request};
-use usbguard_sysfs::policy_fs::{PolicyLoadOptions, load_policy_path};
+use usbguard_sysfs::policy_fs::{PolicyLoadOptions, load_policy_path, write_policy_atomic};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -25,6 +29,8 @@ fn main() -> ExitCode {
         Some("validate") => cmd_validate(args.get(1..).unwrap_or(&[])),
         Some("explain") => cmd_explain(args.get(1..).unwrap_or(&[])),
         Some("inspect") => cmd_inspect(args.get(1..).unwrap_or(&[])),
+        Some("inspect-hid") => cmd_inspect_hid(args.get(1..).unwrap_or(&[])),
+        Some("generate-policy") => cmd_generate_policy(args.get(1..).unwrap_or(&[])),
         Some("ctl") => cmd_ctl(args.get(1..).unwrap_or(&[])),
         Some("version") => {
             println!("usbguard-cli {}", env!("CARGO_PKG_VERSION"));
@@ -46,12 +52,172 @@ fn print_help() {
     println!(
         "usbguard-cli <COMMAND> [OPTIONS]\n\n\
 Commands:\n  \
-validate <policy.toml|dir> [--strict-perms]   Schema-check and security-lint a policy\n  \
-explain  <policy.toml|dir> --id VVVV:PPPP [--interfaces cc:ss:pp,...] [--name S] [--serial S] [--port P] [--hash sha256:...]\n                                                Deterministically trace device & per-interface decision\n  \
-inspect  [--descriptor <file> --name S --serial S]\n                                                Inspect Linux /sys USB devices or parse raw descriptor binary\n  \
-ctl      --socket <path> <list-devices|list-rules|audit-log|reload|override <hash> <allow|block|reject> <ttl> [reason]>\n                                                Send a Varlink RPC request to usbguard-daemon\n  \
-version                                       Show version"
+validate        <policy.toml|dir> [--strict-perms]   Schema-check and security-lint a policy\n  \
+generate-policy [--sysfs-root P] [--with-port] [--no-hash] [--output <file>]\n                                                     Generate strict v1 TOML policy from attached USB devices\n  \
+explain         <policy.toml|dir> --id VVVV:PPPP [--interfaces cc:ss:pp,...] [--name S] [--serial S] [--port P] [--hash sha256:...]\n                                                     Deterministically trace device & per-interface decision\n  \
+inspect         [--descriptor <file> --name S --serial S]\n                                                     Inspect Linux /sys USB devices or parse raw descriptor binary\n  \
+inspect-hid     <report_descriptor_file>             Parse HID 1.11 Report Descriptor for Keyboard/Mouse usages\n  \
+ctl             --socket <path> <list-devices|list-rules|audit-log|reload|override <hash> <allow|block|reject> <ttl> [reason]>\n                                                     Send a Varlink RPC request to usbguard-daemon\n  \
+version                                              Show version"
     );
+}
+
+fn cmd_inspect_hid(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("usage: usbguard-cli inspect-hid <report_descriptor_file>");
+        return ExitCode::FAILURE;
+    };
+    let raw = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: failed to read {path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match inspect_report_descriptor(&raw) {
+        Ok(caps) => {
+            println!("report_descriptor: {path} ({} bytes)", raw.len());
+            println!("  has_keyboard:         {}", caps.has_keyboard);
+            println!("  has_mouse:            {}", caps.has_mouse);
+            println!("  has_consumer_control: {}", caps.has_consumer_control);
+            println!("  has_vendor_defined:   {}", caps.has_vendor_defined);
+            println!(
+                "  usage_pages:          {:?}",
+                caps.usage_pages
+                    .iter()
+                    .map(|p| format!("0x{p:04x}"))
+                    .collect::<Vec<_>>()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: invalid HID report descriptor: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_generate_policy(args: &[String]) -> ExitCode {
+    let mut sysfs_root = String::from("/sys");
+    let mut with_port = false;
+    let mut no_hash = false;
+    let mut output_file: Option<String> = None;
+
+    let mut i = 0usize;
+    while let Some(arg) = args.get(i) {
+        match arg.as_str() {
+            "--with-port" => {
+                with_port = true;
+                i = i.saturating_add(1);
+            }
+            "--no-hash" => {
+                no_hash = true;
+                i = i.saturating_add(1);
+            }
+            "--sysfs-root" => {
+                let Some(v) = args.get(i.saturating_add(1)) else {
+                    eprintln!("error: --sysfs-root requires a path");
+                    return ExitCode::FAILURE;
+                };
+                sysfs_root = v.clone();
+                i = i.saturating_add(2);
+            }
+            "--output" => {
+                let Some(v) = args.get(i.saturating_add(1)) else {
+                    eprintln!("error: --output requires a path");
+                    return ExitCode::FAILURE;
+                };
+                output_file = Some(v.clone());
+                i = i.saturating_add(2);
+            }
+            other => {
+                eprintln!("error: unknown option '{other}'");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (&sysfs_root, with_port, no_hash, &output_file);
+        let _ = (PolicyDefaults::default(), render_policy_toml(&Policy::default()), write_policy_atomic);
+        let _ = (DeviceIdPattern::new, InterfaceMatcher::Exact, PolicyRule::matches);
+        eprintln!("error: generate-policy reads Linux /sys/bus/usb/devices and must be run on Linux");
+        ExitCode::FAILURE
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use usbguard_sysfs::SysFsBackend;
+        use usbguard_sysfs::linux::LinuxSysFs;
+
+        let sysfs = LinuxSysFs::new(&sysfs_root);
+        let paths = match sysfs.list_device_paths() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("error: failed to enumerate USB devices: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        let mut rules = Vec::new();
+        for (idx, p) in paths.iter().enumerate() {
+            let dev = match sysfs.read_device(p) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("warning: skipping {p}: {e}");
+                    continue;
+                }
+            };
+            if dev.is_controller {
+                continue;
+            }
+            let patterns: Vec<InterfacePattern> = dev
+                .interface_classes()
+                .into_iter()
+                .map(|c| InterfacePattern {
+                    class: c.class,
+                    subclass: Some(c.subclass),
+                    protocol: Some(c.protocol),
+                })
+                .collect();
+            let safe_port: String = dev
+                .port
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+                .collect();
+            let id = format!("allow-{idx:02}-{}-{safe_port}", dev.device_id.to_string().replace(':', "-"));
+            rules.push(PolicyRule {
+                id,
+                action: Action::Allow,
+                device_id: DeviceIdPattern::new(Some(dev.device_id.vendor), Some(dev.device_id.product)).ok(),
+                name: if dev.name.is_empty() { None } else { Some(dev.name.clone()) },
+                serial: if dev.serial.is_empty() { None } else { Some(dev.serial.clone()) },
+                hash: if no_hash { None } else { Some(dev.hash) },
+                parent_hash: Some(dev.parent_hash),
+                via_port: if with_port { Some(dev.port.clone()) } else { None },
+                connect_type: None,
+                interfaces: if patterns.is_empty() { None } else { Some(InterfaceMatcher::Exact(patterns)) },
+                allow_interfaces: None,
+            });
+        }
+
+        let policy = Policy {
+            defaults: PolicyDefaults::default(),
+            rules,
+        };
+        let rendered = render_policy_toml(&policy);
+        if let Some(out_path) = output_file {
+            if let Err(e) = write_policy_atomic(Path::new(&out_path), &rendered) {
+                eprintln!("error: failed to write {out_path}: {e}");
+                return ExitCode::FAILURE;
+            }
+            println!("wrote {} rule(s) to {out_path} (mode 0600)", policy.rules.len());
+        } else {
+            print!("{rendered}");
+        }
+        ExitCode::SUCCESS
+    }
 }
 
 fn cmd_ctl(args: &[String]) -> ExitCode {

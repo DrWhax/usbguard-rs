@@ -4,6 +4,7 @@
 //! buffer and ignored process `setgroups`), Linux `SO_PEERGROUPS` returns the peer
 //! process's *actual* kernel supplementary groups directly from the socket.
 
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 
 use usbguard_core::audit::PeerIdentity;
@@ -34,10 +35,13 @@ impl PeerCredentials {
     }
 }
 
-#[cfg(target_os = "linux")]
 pub fn get_peer_credentials(stream: &UnixStream) -> Result<PeerCredentials, SysFsError> {
+    get_peer_credentials_fd(stream.as_raw_fd())
+}
+
+#[cfg(target_os = "linux")]
+pub fn get_peer_credentials_fd(fd: RawFd) -> Result<PeerCredentials, SysFsError> {
     use std::ffi::c_int;
-    use std::os::fd::AsRawFd;
 
     const SOL_SOCKET: c_int = 1;
     const SO_PEERCRED: c_int = 17;
@@ -61,7 +65,6 @@ pub fn get_peer_credentials(stream: &UnixStream) -> Result<PeerCredentials, SysF
         ) -> c_int;
     }
 
-    let fd = stream.as_raw_fd();
     let mut cred = UCred {
         pid: 0,
         uid: u32::MAX,
@@ -121,9 +124,8 @@ pub fn get_peer_credentials(stream: &UnixStream) -> Result<PeerCredentials, SysF
 }
 
 #[cfg(target_os = "macos")]
-pub fn get_peer_credentials(stream: &UnixStream) -> Result<PeerCredentials, SysFsError> {
+pub fn get_peer_credentials_fd(fd: RawFd) -> Result<PeerCredentials, SysFsError> {
     use std::ffi::c_int;
-    use std::os::fd::AsRawFd;
 
     const SOL_LOCAL: c_int = 0;
     const LOCAL_PEERCRED: c_int = 0x001;
@@ -148,7 +150,6 @@ pub fn get_peer_credentials(stream: &UnixStream) -> Result<PeerCredentials, SysF
         ) -> c_int;
     }
 
-    let fd = stream.as_raw_fd();
     let mut xuc = XuCred {
         cr_version: 0,
         cr_uid: u32::MAX,

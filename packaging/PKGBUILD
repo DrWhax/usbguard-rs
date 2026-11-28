@@ -1,0 +1,33 @@
+# Maintainer: usbguard-rs contributors
+pkgname=usbguard-rs
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Security-first, single-threaded Linux USB authorization daemon in Rust'
+arch=('x86_64' 'aarch64')
+url='https://github.com/example/usbguard-rs'
+license=('GPL-2.0-or-later')
+depends=('systemd-libs' 'polkit' 'dbus')
+makedepends=('cargo' 'rust')
+backup=('etc/usbguard-rs/policy.toml')
+
+build() {
+  cd "$startdir/.."
+  cargo build --release --workspace --all-features --locked
+}
+
+check() {
+  cd "$startdir/.."
+  cargo test --workspace --all-features --locked
+}
+
+package() {
+  cd "$startdir/.."
+  install -Dm755 target/release/usbguard-daemon "$pkgdir/usr/sbin/usbguard-daemon"
+  install -Dm755 target/release/usbguard-cli "$pkgdir/usr/bin/usbguard-cli"
+  install -Dm644 packaging/usbguard-rs.service "$pkgdir/usr/lib/systemd/system/usbguard-rs.service"
+  install -Dm644 packaging/org.usbguardrs1.conf "$pkgdir/usr/share/dbus-1/system.d/org.usbguardrs1.conf"
+  install -Dm644 packaging/org.usbguardrs1.policy "$pkgdir/usr/share/polkit-1/actions/org.usbguardrs1.policy"
+  install -dm700 "$pkgdir/etc/usbguard-rs"
+  install -dm700 "$pkgdir/etc/usbguard-rs/policy.d"
+  install -Dm600 packaging/policy.toml.example "$pkgdir/etc/usbguard-rs/policy.toml"
+}

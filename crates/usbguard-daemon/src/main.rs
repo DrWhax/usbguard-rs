@@ -3,10 +3,10 @@
 //! `usbguard-daemon`: single-threaded, level-triggered USB authorization daemon.
 //!
 //! Supports:
-//! - `--headless`: Minimal synchronous Linux `poll()` loop (`netlink_fd` + `signalfd`)
+//! - `--headless`: Minimal synchronous Linux `poll()` loop (`netlink_fd` + `signalfd` + optional `--varlink`)
 //! - `--varlink <path>`: Varlink Unix socket control plane (`SO_PEERCRED` + `SO_PEERGROUPS`)
 //! - `--desktop` (`--features desktop`): Single-threaded Tokio runtime hosting D-Bus
-//!   (`zbus`) + async Polkit + Varlink + netlink/signals on one thread.
+//!   (`zbus`) + async Polkit + non-blocking async Varlink + `AsyncFd` netlink + signals + TTL timer.
 
 use std::env;
 use std::path::PathBuf;
@@ -20,6 +20,7 @@ use usbguard_sysfs::policy_fs::{PolicyLoadOptions, load_policy_path};
 struct CliConfig {
     mode: ControlMode,
     policy_path: PathBuf,
+    sysfs_root: PathBuf,
     varlink_socket: Option<PathBuf>,
     varlink_acl: VarlinkAcl,
     check_permissions: bool,
@@ -32,6 +33,7 @@ fn main() -> ExitCode {
     let mut cfg = CliConfig {
         mode: ControlMode::Headless,
         policy_path: PathBuf::from("/etc/usbguard-rs/policy.toml"),
+        sysfs_root: PathBuf::from("/sys"),
         varlink_socket: None,
         varlink_acl: VarlinkAcl::default(),
         check_permissions: true,
@@ -56,6 +58,13 @@ fn main() -> ExitCode {
                 };
                 cfg.policy_path = PathBuf::from(p);
             }
+            "--sysfs-root" => {
+                let Some(p) = args.next() else {
+                    eprintln!("error: --sysfs-root requires a path");
+                    return ExitCode::FAILURE;
+                };
+                cfg.sysfs_root = PathBuf::from(p);
+            }
             "--varlink" => {
                 let Some(p) = args.next() else {
                     eprintln!("error: --varlink requires a socket path");
@@ -70,6 +79,13 @@ fn main() -> ExitCode {
                 };
                 cfg.varlink_acl.read_uids.push(v);
             }
+            "--allow-modify-uid" => {
+                let Some(v) = args.next().and_then(|s| s.parse::<u32>().ok()) else {
+                    eprintln!("error: --allow-modify-uid requires a numeric UID");
+                    return ExitCode::FAILURE;
+                };
+                cfg.varlink_acl.modify_uids.push(v);
+            }
             "--allow-modify-gid" => {
                 let Some(v) = args.next().and_then(|s| s.parse::<u32>().ok()) else {
                     eprintln!("error: --allow-modify-gid requires a numeric GID");
@@ -80,13 +96,15 @@ fn main() -> ExitCode {
             "--help" | "-h" => {
                 println!(
                     "usbguard-daemon [OPTIONS]\n  \
---headless               Sync poll() mode (SIGHUP reload only, default)\n  \
---desktop                Single-thread async D-Bus + async Polkit (+ Varlink) mode\n  \
+--headless               Sync poll() mode (SIGHUP reload + optional --varlink, default)\n  \
+--desktop                Single-thread async D-Bus + async Polkit + async Varlink + netlink\n  \
 --session-bus            Use D-Bus session bus instead of system bus (testing)\n  \
 --varlink <PATH>         Bind Varlink Unix socket (SO_PEERCRED + SO_PEERGROUPS)\n  \
 --allow-read-uid <UID>   Grant Varlink read access to UID\n  \
+--allow-modify-uid <UID> Grant Varlink modify access to UID\n  \
 --allow-modify-gid <GID> Grant Varlink modify access to GID\n  \
 --policy <PATH>          Path to strict TOML policy file or directory\n  \
+--sysfs-root <PATH>      Sysfs root directory (default: /sys)\n  \
 --no-check-permissions   Disable 0600/root ownership check (dev/testing only)\n  \
 --hide-pii               Redact serial numbers and device hashes from audit logs\n  \
 --dry-run                Load and validate policy, then exit without modifying /sys"
@@ -119,10 +137,11 @@ fn main() -> ExitCode {
 
     if cfg.dry_run {
         println!(
-            "dry-run ok: loaded {} rule(s) from {} (mode={:?}, varlink={:?}, hide_pii={})",
+            "dry-run ok: loaded {} rule(s) from {} (mode={:?}, sysfs={}, varlink={:?}, hide_pii={})",
             policy.rules.len(),
             cfg.policy_path.display(),
             cfg.mode,
+            cfg.sysfs_root.display(),
             cfg.varlink_socket,
             cfg.hide_pii
         );
@@ -146,11 +165,15 @@ fn run_desktop_linux(
     daemon_identity: PeerIdentity,
 ) -> ExitCode {
     use std::sync::{Arc, Mutex};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
+    use tokio::signal::unix::{SignalKind, signal};
+    use usbguard_core::uevent::UEventAction;
     use usbguard_daemon::dbus::DbusManager;
     use usbguard_daemon::reconciler::{ReconcileMode, Reconciler};
     use usbguard_daemon::varlink_server::run_async_varlink;
-    use usbguard_sysfs::linux::{LinuxSysFs, sd_notify_ready};
+    use usbguard_sysfs::UEventWakeup;
+    use usbguard_sysfs::journald::AuditSink;
+    use usbguard_sysfs::linux::{AsyncLinuxUEventSocket, LinuxSysFs, sd_notify_ready};
 
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -164,12 +187,17 @@ fn run_desktop_linux(
     };
 
     rt.block_on(async move {
-        let backend = LinuxSysFs::new("/sys");
+        let audit_sink = AuditSink::new();
+        let backend = LinuxSysFs::new(&cfg.sysfs_root);
         let mut rec = Reconciler::new(backend, policy, daemon_identity, cfg.hide_pii);
         if let Err(err) = rec.reconcile_all(ReconcileMode::InitialEnumeration, Instant::now()) {
             eprintln!("error: initial sysfs enumeration failed: {err}");
             return ExitCode::FAILURE;
         }
+        for r in rec.audit_log() {
+            audit_sink.emit(r);
+        }
+        let mut emitted = rec.audit_log().len();
         let shared = Arc::new(Mutex::new(rec));
 
         let conn_res = if cfg.session_bus {
@@ -216,8 +244,100 @@ fn run_desktop_linux(
             });
         }
 
+        let uevent_async = match AsyncLinuxUEventSocket::open() {
+            Ok(fd) => fd,
+            Err(e) => {
+                eprintln!("error: failed to open async netlink uevent socket: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        let mut sighup = match signal(SignalKind::hangup()) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: failed to register SIGHUP handler: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut sigterm = match signal(SignalKind::terminate()) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: failed to register SIGTERM handler: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut sigint = match signal(SignalKind::interrupt()) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: failed to register SIGINT handler: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut ttl_tick = tokio::time::interval(Duration::from_secs(2));
+
         sd_notify_ready();
-        let _ = tokio::signal::ctrl_c().await;
+
+        loop {
+            tokio::select! {
+                _ = sigterm.recv() => break,
+                _ = sigint.recv() => break,
+                _ = sighup.recv() => {
+                    match load_policy_path(&cfg.policy_path, load_opts) {
+                        Ok(new_policy) => {
+                            if let Ok(mut guard) = shared.lock()
+                                && let Err(e) = guard.reload_policy(new_policy, daemon_identity, Instant::now())
+                            {
+                                eprintln!("error: reconcile after SIGHUP failed: {e}");
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("error: SIGHUP policy reload rejected (keeping previous policy): {e}");
+                        }
+                    }
+                }
+                _ = ttl_tick.tick() => {
+                    if let Ok(mut guard) = shared.lock()
+                        && let Err(e) = guard.expire_overrides_if_needed(Instant::now())
+                    {
+                        eprintln!("warning: override expiration reconcile failed: {e}");
+                    }
+                }
+                ev = uevent_async.next_wakeup() => {
+                    match ev {
+                        Ok(UEventWakeup::Overflow) => {
+                            eprintln!("warning: netlink ENOBUFS; running full sysfs reconciliation");
+                            if let Ok(mut rec_guard) = shared.lock()
+                                && let Err(e) = rec_guard.reconcile_all(ReconcileMode::Runtime, Instant::now())
+                            {
+                                eprintln!("error: overflow reconciliation failed: {e}");
+                            }
+                        }
+                        Ok(UEventWakeup::Device(dev_ev)) => {
+                            if matches!(dev_ev.action, UEventAction::Add | UEventAction::Change)
+                                && let Ok(mut rec_guard) = shared.lock()
+                                && let Err(e) = rec_guard.reconcile_device(&dev_ev.devpath, ReconcileMode::Runtime, Instant::now())
+                            {
+                                eprintln!("warning: failed to reconcile {}: {e}", dev_ev.devpath);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            eprintln!("warning: netlink recv error: {e}");
+                        }
+                    }
+                }
+            }
+
+            if let Ok(rec_guard) = shared.lock()
+                && let Some(new_recs) = rec_guard.audit_log().get(emitted..)
+            {
+                for r in new_recs {
+                    audit_sink.emit(r);
+                }
+                emitted = rec_guard.audit_log().len();
+            }
+        }
+
         ExitCode::SUCCESS
     })
 }
@@ -241,13 +361,34 @@ fn run_platform(
         }
     }
 
+    use std::os::fd::AsRawFd;
     use std::time::Instant;
     use usbguard_core::uevent::UEventAction;
     use usbguard_daemon::reconciler::{ReconcileMode, Reconciler};
+    use usbguard_daemon::varlink_server::{bind_varlink_socket, handle_varlink_stream};
     use usbguard_sysfs::UEventWakeup;
+    use usbguard_sysfs::journald::AuditSink;
     use usbguard_sysfs::linux::{LinuxEventLoop, LinuxSysFs, sd_notify_ready};
 
-    let event_loop = match LinuxEventLoop::new() {
+    let audit_sink = AuditSink::new();
+    let varlink_listener = match cfg.varlink_socket {
+        Some(ref p) => match bind_varlink_socket(p) {
+            Ok(l) => {
+                if let Err(e) = l.set_nonblocking(true) {
+                    eprintln!("error: failed to set varlink listener nonblocking: {e}");
+                    return ExitCode::FAILURE;
+                }
+                Some(l)
+            }
+            Err(e) => {
+                eprintln!("error: failed to bind varlink socket {}: {e}", p.display());
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
+    let event_loop = match LinuxEventLoop::new(varlink_listener.as_ref().map(AsRawFd::as_raw_fd)) {
         Ok(el) => el,
         Err(err) => {
             eprintln!("error: failed to initialize netlink/signalfd event loop: {err}");
@@ -255,7 +396,7 @@ fn run_platform(
         }
     };
 
-    let backend = LinuxSysFs::new("/sys");
+    let backend = LinuxSysFs::new(&cfg.sysfs_root);
     let mut reconciler = Reconciler::new(backend, policy, daemon_identity, cfg.hide_pii);
 
     if let Err(err) = reconciler.reconcile_all(ReconcileMode::InitialEnumeration, Instant::now()) {
@@ -263,15 +404,37 @@ fn run_platform(
         return ExitCode::FAILURE;
     }
     for rec in reconciler.audit_log() {
-        println!("{}", rec.to_json_line());
+        audit_sink.emit(rec);
     }
 
     sd_notify_ready();
 
-    let mut printed = reconciler.audit_log().len();
+    let mut emitted = reconciler.audit_log().len();
     loop {
         match event_loop.next_wakeup() {
             Ok(UEventWakeup::ShutdownSignal) => break,
+            Ok(UEventWakeup::Tick) => {
+                if let Err(err) = reconciler.expire_overrides_if_needed(Instant::now()) {
+                    eprintln!("warning: override expiration reconcile failed: {err}");
+                }
+            }
+            Ok(UEventWakeup::VarlinkReady) => {
+                if let Some(ref listener) = varlink_listener
+                    && let Ok((mut stream, _)) = listener.accept()
+                {
+                    let _ = stream.set_nonblocking(false);
+                    if let Err(e) = handle_varlink_stream(
+                        &mut stream,
+                        &mut reconciler,
+                        &cfg.varlink_acl,
+                        &cfg.policy_path,
+                        load_opts,
+                        Instant::now(),
+                    ) {
+                        eprintln!("warning: varlink client error: {e}");
+                    }
+                }
+            }
             Ok(UEventWakeup::ReloadSignal) => match load_policy_path(&cfg.policy_path, load_opts) {
                 Ok(new_policy) => {
                     if let Err(err) =
@@ -281,7 +444,9 @@ fn run_platform(
                     }
                 }
                 Err(err) => {
-                    eprintln!("error: SIGHUP policy reload rejected (keeping previous policy): {err}");
+                    eprintln!(
+                        "error: SIGHUP policy reload rejected (keeping previous policy): {err}"
+                    );
                 }
             },
             Ok(UEventWakeup::Overflow) => {
@@ -307,11 +472,11 @@ fn run_platform(
             }
         }
 
-        if let Some(new_records) = reconciler.audit_log().get(printed..) {
+        if let Some(new_records) = reconciler.audit_log().get(emitted..) {
             for rec in new_records {
-                println!("{}", rec.to_json_line());
+                audit_sink.emit(rec);
             }
-            printed = reconciler.audit_log().len();
+            emitted = reconciler.audit_log().len();
         }
     }
 

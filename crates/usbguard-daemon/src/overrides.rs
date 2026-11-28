@@ -60,7 +60,14 @@ impl TempOverrides {
         }
     }
 
-    pub fn prune_expired(&mut self, now: Instant) {
+    pub fn prune_expired(&mut self, now: Instant) -> bool {
+        let before = self.entries.len();
         self.entries.retain(|_, e| now < e.expires_at);
+        self.entries.len() < before
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 }

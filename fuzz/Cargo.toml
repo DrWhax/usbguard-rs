@@ -1,0 +1,37 @@
+[package]
+name = "usbguard-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+usbguard-core = { path = "../crates/usbguard-core" }
+
+[[bin]]
+name = "fuzz_descriptors"
+path = "fuzz_targets/fuzz_descriptors.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_policy_toml"
+path = "fuzz_targets/fuzz_policy_toml.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_uevent"
+path = "fuzz_targets/fuzz_uevent.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_varlink"
+path = "fuzz_targets/fuzz_varlink.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_hid_report"
+path = "fuzz_targets/fuzz_hid_report.rs"
+doc = false

@@ -8,6 +8,12 @@ description = "Thin Linux SysFS and NETLINK_KOBJECT_UEVENT boundary with cross-p
 
 [dependencies]
 usbguard-core = { path = "../usbguard-core" }
+tokio = { version = "1", features = ["net"], optional = true }
+
+[features]
+default = []
+# Safe Tokio AsyncFd wrapper for LinuxUEventSocket (registers Interest::READABLE only)
+async-uevent = ["dep:tokio"]
 
 [lints]
 workspace = true

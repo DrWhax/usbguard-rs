@@ -9,13 +9,13 @@ description = "Single-threaded level-triggered USB authorization daemon (headles
 [dependencies]
 usbguard-core = { path = "../usbguard-core" }
 usbguard-sysfs = { path = "../usbguard-sysfs" }
-tokio = { version = "1", features = ["rt", "net", "time", "signal", "io-util"], optional = true }
+tokio = { version = "1", features = ["rt", "net", "time", "signal", "io-util", "macros"], optional = true }
 zbus = { version = "5", default-features = false, features = ["tokio"], optional = true }
 
 [features]
 default = []
 # Desktop mode: single-threaded Tokio + zbus D-Bus + async Polkit + async Varlink
-desktop = ["dep:tokio", "dep:zbus"]
+desktop = ["dep:tokio", "dep:zbus", "usbguard-sysfs/async-uevent"]
 
 [lints]
 workspace = true

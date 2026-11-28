@@ -1,6 +1,7 @@
 //! Thin Linux SysFS + `NETLINK_KOBJECT_UEVENT` boundary, secure policy filesystem
-//! loader, and cross-platform mock backend.
+//! loader, native journald audit sink, and cross-platform mock backend.
 
+pub mod journald;
 pub mod mock;
 pub mod peer_cred;
 pub mod policy_fs;
@@ -23,6 +24,10 @@ pub enum UEventWakeup {
     Overflow,
     ReloadSignal,
     ShutdownSignal,
+    /// Optional Varlink Unix socket has an incoming connection ready.
+    VarlinkReady,
+    /// Periodic poll timeout for expiring in-memory TTL overrides.
+    Tick,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
