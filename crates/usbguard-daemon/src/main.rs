@@ -157,7 +157,7 @@ fn main() -> ExitCode {
     run_platform(&cfg, load_opts, policy, daemon_identity)
 }
 
-#[cfg(all(target_os = "linux", feature = "desktop"))]
+#[cfg(feature = "desktop")]
 fn run_desktop_linux(
     cfg: &CliConfig,
     load_opts: PolicyLoadOptions,
@@ -364,7 +364,6 @@ fn run_desktop_linux(
     })
 }
 
-#[cfg(target_os = "linux")]
 fn run_platform(
     cfg: &CliConfig,
     load_opts: PolicyLoadOptions,
@@ -503,20 +502,4 @@ fn run_platform(
     }
 
     ExitCode::SUCCESS
-}
-
-#[cfg(not(target_os = "linux"))]
-fn run_platform(
-    cfg: &CliConfig,
-    _load_opts: PolicyLoadOptions,
-    policy: usbguard_core::policy::Policy,
-    _daemon_identity: PeerIdentity,
-) -> ExitCode {
-    eprintln!(
-        "usbguard-daemon requires Linux (/sys + NETLINK_KOBJECT_UEVENT) for live enforcement; use --dry-run on non-Linux hosts (loaded {} rule(s) from {}, mode={:?})",
-        policy.rules.len(),
-        cfg.policy_path.display(),
-        cfg.mode
-    );
-    ExitCode::FAILURE
 }

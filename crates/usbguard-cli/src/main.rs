@@ -16,10 +16,8 @@ use usbguard_core::decision::decide;
 use usbguard_core::device::{ConnectType, DeviceSnapshot, InterfaceSnapshot};
 use usbguard_core::hash::{DeviceHash, compute_device_hash, compute_parent_path_hash};
 use usbguard_core::hid::inspect_report_descriptor;
-use usbguard_core::policy::{Action, InterfaceMatcher, Policy, PolicyDefaults, PolicyRule};
-use usbguard_core::usb::{
-    DeviceIdPattern, InterfacePattern, UsbDeviceId, UsbInterfaceClass, parse_descriptors,
-};
+use usbguard_core::policy::{Action, Policy, PolicyDefaults, PolicyRule};
+use usbguard_core::usb::{InterfacePattern, UsbDeviceId, UsbInterfaceClass, parse_descriptors};
 use usbguard_core::varlink::{MAX_VARLINK_MESSAGE_BYTES, VarlinkMethod, encode_request};
 use usbguard_sysfs::policy_fs::{PolicyLoadOptions, load_policy_path, write_policy_atomic};
 
@@ -137,87 +135,63 @@ fn cmd_generate_policy(args: &[String]) -> ExitCode {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (&sysfs_root, with_port, no_hash, &output_file);
-        let _ = (PolicyDefaults::default(), render_policy_toml(&Policy::default()), write_policy_atomic);
-        let _ = (DeviceIdPattern::new, InterfaceMatcher::Exact, PolicyRule::matches);
-        eprintln!("error: generate-policy reads Linux /sys/bus/usb/devices and must be run on Linux");
-        ExitCode::FAILURE
-    }
+    use usbguard_sysfs::SysFsBackend;
+    use usbguard_sysfs::linux::LinuxSysFs;
 
-    #[cfg(target_os = "linux")]
-    {
-        use usbguard_sysfs::SysFsBackend;
-        use usbguard_sysfs::linux::LinuxSysFs;
+    let sysfs = LinuxSysFs::new(&sysfs_root);
+    let paths = match sysfs.list_device_paths() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: failed to enumerate USB devices: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
-        let sysfs = LinuxSysFs::new(&sysfs_root);
-        let paths = match sysfs.list_device_paths() {
-            Ok(p) => p,
+    let mut rules = Vec::new();
+    for (idx, p) in paths.iter().enumerate() {
+        let dev = match sysfs.read_device(p) {
+            Ok(d) => d,
             Err(e) => {
-                eprintln!("error: failed to enumerate USB devices: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-
-        let mut rules = Vec::new();
-        for (idx, p) in paths.iter().enumerate() {
-            let dev = match sysfs.read_device(p) {
-                Ok(d) => d,
-                Err(e) => {
-                    eprintln!("warning: skipping {p}: {e}");
-                    continue;
-                }
-            };
-            if dev.is_controller {
+                eprintln!("warning: skipping {p}: {e}");
                 continue;
             }
-            let patterns: Vec<InterfacePattern> = dev
-                .interface_classes()
-                .into_iter()
-                .map(|c| InterfacePattern {
-                    class: c.class,
-                    subclass: Some(c.subclass),
-                    protocol: Some(c.protocol),
-                })
-                .collect();
-            let safe_port: String = dev
-                .port
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
-                .collect();
-            let id = format!("allow-{idx:02}-{}-{safe_port}", dev.device_id.to_string().replace(':', "-"));
-            rules.push(PolicyRule {
-                id,
-                action: Action::Allow,
-                device_id: DeviceIdPattern::new(Some(dev.device_id.vendor), Some(dev.device_id.product)).ok(),
-                name: if dev.name.is_empty() { None } else { Some(dev.name.clone()) },
-                serial: if dev.serial.is_empty() { None } else { Some(dev.serial.clone()) },
-                hash: if no_hash { None } else { Some(dev.hash) },
-                parent_hash: Some(dev.parent_hash),
-                via_port: if with_port { Some(dev.port.clone()) } else { None },
-                connect_type: None,
-                interfaces: if patterns.is_empty() { None } else { Some(InterfaceMatcher::Exact(patterns)) },
-                allow_interfaces: None,
-            });
-        }
-
-        let policy = Policy {
-            defaults: PolicyDefaults::default(),
-            rules,
         };
-        let rendered = render_policy_toml(&policy);
-        if let Some(out_path) = output_file {
-            if let Err(e) = write_policy_atomic(Path::new(&out_path), &rendered) {
-                eprintln!("error: failed to write {out_path}: {e}");
-                return ExitCode::FAILURE;
-            }
-            println!("wrote {} rule(s) to {out_path} (mode 0600)", policy.rules.len());
-        } else {
-            print!("{rendered}");
+        if dev.is_controller {
+            continue;
         }
-        ExitCode::SUCCESS
+        let safe_port: String = dev
+            .port
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let id = format!(
+            "allow-{idx:02}-{}-{safe_port}",
+            dev.device_id.to_string().replace(':', "-")
+        );
+        rules.push(PolicyRule::from_device_allow(&dev, id, with_port, !no_hash));
     }
+
+    let policy = Policy {
+        defaults: PolicyDefaults::default(),
+        rules,
+    };
+    let rendered = render_policy_toml(&policy);
+    if let Some(out_path) = output_file {
+        if let Err(e) = write_policy_atomic(Path::new(&out_path), &rendered) {
+            eprintln!("error: failed to write {out_path}: {e}");
+            return ExitCode::FAILURE;
+        }
+        println!("wrote {} rule(s) to {out_path} (mode 0600)", policy.rules.len());
+    } else {
+        print!("{rendered}");
+    }
+    ExitCode::SUCCESS
 }
 
 fn cmd_ctl(args: &[String]) -> ExitCode {
@@ -563,40 +537,32 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
     }
 
     let Some(path) = descriptor_file else {
-        #[cfg(target_os = "linux")]
-        {
-            use usbguard_sysfs::SysFsBackend;
-            use usbguard_sysfs::linux::LinuxSysFs;
-            let sysfs = LinuxSysFs::new("/sys");
-            match sysfs.list_device_paths() {
-                Ok(paths) => {
-                    for p in paths {
-                        match sysfs.read_device(&p) {
-                            Ok(d) => println!(
-                                "{} id={} port={} name={:?} hash={} interfaces={:?}",
-                                d.sysfs_path,
-                                d.device_id,
-                                d.port,
-                                d.name,
-                                d.hash,
-                                d.interface_classes()
-                            ),
-                            Err(e) => eprintln!("warning: {p}: {e}"),
-                        }
+        use usbguard_sysfs::SysFsBackend;
+        use usbguard_sysfs::linux::LinuxSysFs;
+        let sysfs = LinuxSysFs::new("/sys");
+        return match sysfs.list_device_paths() {
+            Ok(paths) => {
+                for p in paths {
+                    match sysfs.read_device(&p) {
+                        Ok(d) => println!(
+                            "{} id={} port={} name={:?} hash={} interfaces={:?}",
+                            d.sysfs_path,
+                            d.device_id,
+                            d.port,
+                            d.name,
+                            d.hash,
+                            d.interface_classes()
+                        ),
+                        Err(e) => eprintln!("warning: {p}: {e}"),
                     }
-                    return ExitCode::SUCCESS;
                 }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::FAILURE;
-                }
+                ExitCode::SUCCESS
             }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            eprintln!("usage: usbguard-cli inspect --descriptor <raw-descriptors.bin> [--name S] [--serial S]");
-            return ExitCode::FAILURE;
-        }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
     };
 
     let raw = match fs::read(&path) {

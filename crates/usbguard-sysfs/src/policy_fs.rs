@@ -23,20 +23,8 @@ use usbguard_core::config::{
 use usbguard_core::policy::{Policy, PolicyRule};
 
 const MAX_POLICY_FILE_BYTES: u64 = 1024 * 1024; // 1 MiB
-
-#[cfg(target_os = "linux")]
 const O_NOFOLLOW: i32 = 0x20000;
-#[cfg(target_os = "macos")]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-const O_NOFOLLOW: i32 = 0;
-
-#[cfg(target_os = "linux")]
 const O_CLOEXEC: i32 = 0x80000;
-#[cfg(target_os = "macos")]
-const O_CLOEXEC: i32 = 0x100_0000;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-const O_CLOEXEC: i32 = 0;
 
 #[derive(Debug, Clone, Copy)]
 pub struct PolicyLoadOptions {

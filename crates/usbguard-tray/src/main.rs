@@ -63,14 +63,11 @@ fn main() -> ExitCode {
 
     let wm = detect_window_manager();
 
-    // On Linux `--start-hidden`, run a lightweight StatusNotifierItem tray host without
+    // With `--start-hidden`, run a lightweight StatusNotifierItem tray host without
     // creating a hidden Wayland/OpenGL window. Clicking the tray icon spawns `--popup`.
-    #[cfg(target_os = "linux")]
     if start_hidden && !popup_only {
         return run_tray_host_linux(&transport, wm);
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = start_hidden;
 
     run_egui_window(&transport, wm, popup_only)
 }
@@ -140,7 +137,6 @@ fn run_egui_window(transport: &DaemonTransport, wm: WindowManager, popup_only: b
 /// Lightweight Linux menubar host (`--start-hidden`): keeps the StatusNotifierItem tray
 /// active with zero GPU/Wayland surface overhead, and spawns `usbguard-tray --popup`
 /// on demand when clicked (ideal for Niri, Hyprland, Sway, Waybar, and KDE).
-#[cfg(target_os = "linux")]
 fn run_tray_host_linux(transport: &DaemonTransport, wm: WindowManager) -> ExitCode {
     use std::process::{Child, Command};
     use std::time::Duration;

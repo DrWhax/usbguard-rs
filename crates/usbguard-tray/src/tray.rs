@@ -1,33 +1,28 @@
-//! Linux StatusNotifierItem (SNI) menubar tray integration using pure-Rust `ksni`,
-//! with a clean cross-platform stub on non-Linux hosts.
+//! Linux StatusNotifierItem (SNI) menubar tray integration using pure-Rust `ksni`.
 
 use std::sync::mpsc::Sender;
 
+use ksni::blocking::TrayMethods;
+use ksni::menu::{StandardItem, SubMenu};
+use ksni::{Icon, MenuItem, ToolTip, Tray};
+use usbguard_core::policy::Action;
+
 use crate::client::{DaemonCommand, DeviceInfo};
+use crate::icon::{ICON_SIZE, shield_icon_argb32};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub enum UiCommand {
     ShowWindow,
     ToggleWindow,
     Quit,
 }
 
-#[cfg(target_os = "linux")]
-mod linux_tray {
-    use super::*;
-    use crate::icon::{ICON_SIZE, shield_icon_argb32};
-    use ksni::blocking::TrayMethods;
-    use ksni::menu::{StandardItem, SubMenu};
-    use ksni::{Icon, MenuItem, ToolTip, Tray};
-    use usbguard_core::policy::Action;
-
-    struct UsbGuardTray {
-        devices: Vec<DeviceInfo>,
-        cmd_tx: Sender<DaemonCommand>,
-        ui_tx: Sender<UiCommand>,
-        wake_ui: Box<dyn Fn() + Send + Sync>,
-    }
+struct UsbGuardTray {
+    devices: Vec<DeviceInfo>,
+    cmd_tx: Sender<DaemonCommand>,
+    ui_tx: Sender<UiCommand>,
+    wake_ui: Box<dyn Fn() + Send + Sync>,
+}
 
     impl UsbGuardTray {
         fn blocked_devices(&self) -> Vec<&DeviceInfo> {
@@ -258,35 +253,3 @@ mod linux_tray {
             }
         }
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-mod fallback_tray {
-    use super::*;
-
-    pub struct TrayHandle;
-
-    impl TrayHandle {
-        #[must_use]
-        pub fn spawn(
-            _cmd_tx: Sender<DaemonCommand>,
-            _ui_tx: Sender<UiCommand>,
-            _wake_ui: Box<dyn Fn() + Send + Sync>,
-        ) -> Self {
-            Self
-        }
-
-        #[must_use]
-        pub fn is_active(&self) -> bool {
-            false
-        }
-
-        pub fn update_devices(&self, _devices: Vec<DeviceInfo>) {}
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub use linux_tray::TrayHandle;
-
-#[cfg(not(target_os = "linux"))]
-pub use fallback_tray::TrayHandle;

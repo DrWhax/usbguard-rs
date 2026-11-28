@@ -39,7 +39,6 @@ pub fn get_peer_credentials(stream: &UnixStream) -> Result<PeerCredentials, SysF
     get_peer_credentials_fd(stream.as_raw_fd())
 }
 
-#[cfg(target_os = "linux")]
 pub fn get_peer_credentials_fd(fd: RawFd) -> Result<PeerCredentials, SysFsError> {
     use std::ffi::c_int;
 
@@ -120,88 +119,6 @@ pub fn get_peer_credentials_fd(fd: RawFd) -> Result<PeerCredentials, SysFsError>
             pid: u32::try_from(cred.pid).unwrap_or(0),
         },
         supplementary_gids: groups,
-    })
-}
-
-#[cfg(target_os = "macos")]
-pub fn get_peer_credentials_fd(fd: RawFd) -> Result<PeerCredentials, SysFsError> {
-    use std::ffi::c_int;
-
-    const SOL_LOCAL: c_int = 0;
-    const LOCAL_PEERCRED: c_int = 0x001;
-    const LOCAL_PEERPID: c_int = 0x002;
-    const NGROUPS: usize = 16;
-
-    #[repr(C)]
-    struct XuCred {
-        cr_version: u32,
-        cr_uid: u32,
-        cr_ngroups: i16,
-        cr_groups: [u32; NGROUPS],
-    }
-
-    unsafe extern "C" {
-        fn getsockopt(
-            fd: c_int,
-            level: c_int,
-            optname: c_int,
-            optval: *mut core::ffi::c_void,
-            optlen: *mut u32,
-        ) -> c_int;
-    }
-
-    let mut xuc = XuCred {
-        cr_version: 0,
-        cr_uid: u32::MAX,
-        cr_ngroups: 0,
-        cr_groups: [0; NGROUPS],
-    };
-    let mut len = size_of::<XuCred>() as u32;
-    // SAFETY: `xuc` matches macOS `struct xucred` for `LOCAL_PEERCRED`.
-    let rc = unsafe {
-        getsockopt(
-            fd,
-            SOL_LOCAL,
-            LOCAL_PEERCRED,
-            (&raw mut xuc).cast(),
-            &raw mut len,
-        )
-    };
-    if rc != 0 {
-        return Err(SysFsError::Io(format!(
-            "getsockopt(LOCAL_PEERCRED) failed: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-
-    let mut pid: i32 = 0;
-    let mut pid_len = size_of::<i32>() as u32;
-    // SAFETY: `pid` is a valid stack `i32` for `LOCAL_PEERPID`.
-    let _ = unsafe {
-        getsockopt(
-            fd,
-            SOL_LOCAL,
-            LOCAL_PEERPID,
-            (&raw mut pid).cast(),
-            &raw mut pid_len,
-        )
-    };
-
-    let ngroups = usize::try_from(xuc.cr_ngroups).unwrap_or(0).min(NGROUPS);
-    let primary_gid = xuc.cr_groups.first().copied().unwrap_or(u32::MAX);
-    let supplementary_gids = xuc
-        .cr_groups
-        .get(1..ngroups)
-        .map(<[u32]>::to_vec)
-        .unwrap_or_default();
-
-    Ok(PeerCredentials {
-        identity: PeerIdentity {
-            uid: xuc.cr_uid,
-            gid: primary_gid,
-            pid: u32::try_from(pid).unwrap_or(0),
-        },
-        supplementary_gids,
     })
 }
 

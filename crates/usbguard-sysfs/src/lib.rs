@@ -1,13 +1,14 @@
 //! Thin Linux SysFS + `NETLINK_KOBJECT_UEVENT` boundary, secure policy filesystem
-//! loader, native journald audit sink, and cross-platform mock backend.
+//! loader, native journald audit sink, and in-memory mock backend.
+
+#[cfg(not(target_os = "linux"))]
+compile_error!("usbguard-sysfs targets Linux only");
 
 pub mod journald;
+pub mod linux;
 pub mod mock;
 pub mod peer_cred;
 pub mod policy_fs;
-
-#[cfg(target_os = "linux")]
-pub mod linux;
 
 use std::fmt;
 

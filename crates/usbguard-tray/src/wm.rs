@@ -85,7 +85,6 @@ pub fn detect_window_manager() -> WindowManager {
 
 /// On Niri, attempts to focus an already-open `org.usbguardrs.tray` window using `niri msg`.
 /// Best-effort only; silently ignored on other compositors or if `niri` CLI is unavailable.
-#[cfg(target_os = "linux")]
 pub fn try_focus_existing_popup(wm: WindowManager) -> bool {
     if wm != WindowManager::Niri {
         return false;

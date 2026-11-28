@@ -22,7 +22,7 @@ check() {
 
 package() {
   cd "$startdir/.."
-  install -Dm755 target/release/usbguard-daemon "$pkgdir/usr/sbin/usbguard-daemon"
+  install -Dm755 target/release/usbguard-daemon "$pkgdir/usr/bin/usbguard-daemon"
   install -Dm755 target/release/usbguard-cli "$pkgdir/usr/bin/usbguard-cli"
   install -Dm755 target/release/usbguard-tray "$pkgdir/usr/bin/usbguard-tray"
   install -Dm644 packaging/usbguard-tray.desktop "$pkgdir/etc/xdg/autostart/usbguard-tray.desktop"

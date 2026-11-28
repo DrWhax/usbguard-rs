@@ -49,7 +49,7 @@ This build enables `--desktop` (D-Bus, asynchronous Polkit, asynchronous Varlink
 1. Copy the binaries to system directories.
 
    ```bash
-   sudo install -Dm755 target/release/usbguard-daemon /usr/sbin/usbguard-daemon
+   sudo install -Dm755 target/release/usbguard-daemon /usr/bin/usbguard-daemon
    sudo install -Dm755 target/release/usbguard-cli /usr/bin/usbguard-cli
    ```
 
@@ -150,7 +150,7 @@ The repository includes a package script at `packaging/PKGBUILD`.
 
 The package installs:
 
-- `/usr/sbin/usbguard-daemon` (built with `--features desktop`)
+- `/usr/bin/usbguard-daemon` (built with `--features desktop`)
 - `/usr/bin/usbguard-cli`
 - `/usr/bin/usbguard-tray`
 - `/usr/lib/systemd/system/usbguard-rs.service`

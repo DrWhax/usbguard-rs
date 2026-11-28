@@ -90,7 +90,6 @@ pub fn shield_icon_rgba(has_blocked: bool) -> Vec<u8> {
 }
 
 /// Converts RGBA8 pixels to ARGB32 network byte order for Linux StatusNotifierItem (`ksni`).
-#[cfg(target_os = "linux")]
 #[must_use]
 pub fn shield_icon_argb32(has_blocked: bool) -> Vec<u8> {
     let rgba = shield_icon_rgba(has_blocked);

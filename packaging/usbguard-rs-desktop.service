@@ -7,7 +7,7 @@ Conflicts=usbguard-rs.service
 [Service]
 Type=notify
 OOMScoreAdjust=-1000
-ExecStart=/usr/sbin/usbguard-daemon --desktop --policy /etc/usbguard-rs/policy.d
+ExecStart=/usr/bin/usbguard-daemon --desktop --policy /etc/usbguard-rs/policy.d
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 
