@@ -207,7 +207,6 @@ const DEVICE_DESC_LEN: u8 = 18;
 const CONFIG_DESC_LEN: u8 = 9;
 const INTERFACE_DESC_LEN: u8 = 9;
 const ENDPOINT_DESC_LEN: u8 = 7;
-const AUDIO_ENDPOINT_DESC_LEN: u8 = 9;
 const MAX_DESCRIPTORS: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -285,7 +284,11 @@ pub fn parse_descriptors(raw: &[u8]) -> Result<ParsedDescriptors, UsbParseError>
                 seen_interface = false;
             }
             DESC_TYPE_CONFIGURATION => {
-                if b_length != CONFIG_DESC_LEN {
+                // Mirror the kernel (`usb_parse_configuration`): only lengths BELOW the
+                // standard size are invalid; longer descriptors are accepted and the
+                // extra bytes ignored. Rejecting them here would let a device that the
+                // kernel happily enumerates make the daemon's parser fail.
+                if b_length < CONFIG_DESC_LEN {
                     return Err(UsbParseError::UnexpectedDescriptorSize {
                         descriptor_type: b_type,
                         size: b_length,
@@ -298,7 +301,8 @@ pub fn parse_descriptors(raw: &[u8]) -> Result<ParsedDescriptors, UsbParseError>
                 seen_interface = false;
             }
             DESC_TYPE_INTERFACE => {
-                if b_length != INTERFACE_DESC_LEN {
+                // Kernel `usb_parse_interface` accepts `bLength >= USB_DT_INTERFACE_SIZE`.
+                if b_length < INTERFACE_DESC_LEN {
                     return Err(UsbParseError::UnexpectedDescriptorSize {
                         descriptor_type: b_type,
                         size: b_length,
@@ -321,7 +325,8 @@ pub fn parse_descriptors(raw: &[u8]) -> Result<ParsedDescriptors, UsbParseError>
                 interfaces.push(iface);
             }
             DESC_TYPE_ENDPOINT => {
-                if b_length != ENDPOINT_DESC_LEN && b_length != AUDIO_ENDPOINT_DESC_LEN {
+                // Kernel `usb_parse_endpoint` accepts any `bLength >= USB_DT_ENDPOINT_SIZE`.
+                if b_length < ENDPOINT_DESC_LEN {
                     return Err(UsbParseError::UnexpectedDescriptorSize {
                         descriptor_type: b_type,
                         size: b_length,
@@ -384,5 +389,23 @@ mod tests {
         assert_eq!(parse_descriptors(&[]), Err(UsbParseError::MissingDeviceDescriptor));
         assert_eq!(parse_descriptors(&[1, 1]), Err(UsbParseError::InvalidLength(1)));
         assert_eq!(parse_descriptors(&[18, 1, 0]), Err(UsbParseError::TruncatedBody { expected: 18, available: 3 }));
+    }
+
+    #[test]
+    fn descriptor_parser_accepts_oversized_lengths_like_the_kernel() {
+        let mut d = vec![18u8, 1, 0, 2, 0, 0, 0, 64, 0x50, 0x10, 0x07, 0x04, 0, 5, 1, 2, 3, 1];
+        // Configuration descriptor with bLength = 10 (kernel accepts > 9).
+        d.extend_from_slice(&[10, 2, 30, 0, 1, 1, 0, 0x80, 50, 0]);
+        // Interface descriptor with bLength = 10.
+        d.extend_from_slice(&[10, 4, 0, 0, 1, 3, 1, 1, 0, 0]);
+        // Endpoint descriptor with bLength = 8.
+        d.extend_from_slice(&[8, 5, 0x81, 3, 8, 0, 10, 0]);
+        let parsed = parse_descriptors(&d).unwrap();
+        assert_eq!(parsed.interfaces.len(), 1);
+        assert_eq!(parsed.interfaces.first().unwrap().class, UsbInterfaceClass::new(3, 1, 1));
+        // Below-minimum lengths are still rejected.
+        let mut short = d.get(..18).unwrap().to_vec();
+        short.extend_from_slice(&[8, 2, 8, 0, 1, 1, 0, 0x80]);
+        assert!(parse_descriptors(&short).is_err());
     }
 }

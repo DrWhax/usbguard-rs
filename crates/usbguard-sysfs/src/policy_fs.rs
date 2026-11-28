@@ -23,8 +23,7 @@ use usbguard_core::config::{
 use usbguard_core::policy::{Policy, PolicyRule};
 
 const MAX_POLICY_FILE_BYTES: u64 = 1024 * 1024; // 1 MiB
-const O_NOFOLLOW: i32 = 0x20000;
-const O_CLOEXEC: i32 = 0x80000;
+use crate::oflags::{O_CLOEXEC, O_NOFOLLOW};
 
 #[derive(Debug, Clone, Copy)]
 pub struct PolicyLoadOptions {
@@ -80,6 +79,19 @@ pub fn load_policy_path(path: &Path, opts: PolicyLoadOptions) -> Result<Policy, 
     if meta.is_dir() {
         load_policy_dir(path, opts)
     } else {
+        if opts.check_permissions {
+            // A writable parent directory would let another user replace the policy
+            // file (rename over it) between reloads, so check it like a drop-in dir.
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let parent_meta = fs::metadata(parent).map_err(|source| PolicyFsError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+            validate_dir_metadata(parent, &parent_meta, opts.require_root_owned)?;
+        }
         load_policy_file(path, opts)
     }
 }

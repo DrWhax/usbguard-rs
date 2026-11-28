@@ -94,13 +94,13 @@ pub fn get_peer_credentials_fd(fd: RawFd) -> Result<PeerCredentials, SysFsError>
             )
         };
         if grc == 0 {
-            let count = (byte_len as usize) / size_of::<u32>();
+            let count = (byte_len as usize).checked_div(size_of::<u32>()).unwrap_or(0);
             groups.truncate(count);
             break;
         }
         let err = std::io::Error::last_os_error();
         if err.raw_os_error() == Some(ERANGE) {
-            let needed = (byte_len as usize) / size_of::<u32>();
+            let needed = (byte_len as usize).checked_div(size_of::<u32>()).unwrap_or(0);
             if needed > 65_536 {
                 return Err(SysFsError::Io(String::from("SO_PEERGROUPS too large")));
             }

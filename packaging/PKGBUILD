@@ -9,7 +9,7 @@ license=('GPL-2.0-or-later')
 depends=('systemd-libs' 'polkit' 'dbus' 'libbpf')
 makedepends=('cargo' 'rust' 'clang')
 conflicts=('usbguard')
-backup=('etc/usbguard-rs/policy.toml')
+backup=('etc/usbguard-rs/policy.toml' 'etc/usbguard-rs/policy.d/10-base.toml')
 
 build() {
   cd "$startdir/.."
@@ -29,7 +29,10 @@ package() {
   install -Dm755 target/release/usbguard-tray "$pkgdir/usr/bin/usbguard-tray"
   install -Dm755 bpf/usbguard-hid-bpf "$pkgdir/usr/bin/usbguard-hid-bpf"
   install -Dm644 bpf/hid_keyboard_guard.bpf.o "$pkgdir/usr/lib/usbguard-rs/hid_keyboard_guard.bpf.o"
-  install -Dm644 packaging/99-usbguard-hid-bpf.rules "$pkgdir/usr/share/doc/usbguard-rs/99-usbguard-hid-bpf.rules"
+  # Active rule, but inert until usbguard-hid-bpf-gate.service creates its flag file.
+  install -Dm644 packaging/99-usbguard-hid-bpf.rules "$pkgdir/usr/lib/udev/rules.d/99-usbguard-hid-bpf.rules"
+  install -Dm644 packaging/usbguard-hid-bpf-gate.service "$pkgdir/usr/lib/systemd/system/usbguard-hid-bpf-gate.service"
+  install -Dm644 docs/security.md "$pkgdir/usr/share/doc/usbguard-rs/security.md"
   install -Dm644 packaging/usbguard-tray.desktop "$pkgdir/usr/share/applications/usbguard-tray.desktop"
   install -Dm644 packaging/usbguard-tray.service "$pkgdir/usr/lib/systemd/user/usbguard-tray.service"
   install -Dm644 packaging/usbguard-rs.service "$pkgdir/usr/lib/systemd/system/usbguard-rs.service"
@@ -40,4 +43,7 @@ package() {
   install -dm700 "$pkgdir/etc/usbguard-rs"
   install -dm700 "$pkgdir/etc/usbguard-rs/policy.d"
   install -Dm600 packaging/policy.toml.example "$pkgdir/etc/usbguard-rs/policy.toml"
+  # usbguard-rs-desktop.service loads policy.d/; without a base file it would run on
+  # built-in defaults and block every non-controller device, keyboards included.
+  install -Dm600 packaging/policy.toml.example "$pkgdir/etc/usbguard-rs/policy.d/10-base.toml"
 }

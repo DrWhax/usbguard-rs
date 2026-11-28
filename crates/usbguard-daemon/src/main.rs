@@ -190,14 +190,14 @@ fn run_desktop_linux(
         let audit_sink = AuditSink::new();
         let backend = LinuxSysFs::new(&cfg.sysfs_root);
         let mut rec = Reconciler::new(backend, policy, daemon_identity, cfg.hide_pii);
-        if let Err(err) = rec.reconcile_all(ReconcileMode::InitialEnumeration, Instant::now()) {
+        if let Err(err) = initial_enumeration(&mut rec) {
             eprintln!("error: initial sysfs enumeration failed: {err}");
             return ExitCode::FAILURE;
         }
         for r in rec.audit_log() {
             audit_sink.emit(r);
         }
-        let mut emitted = rec.audit_log().len();
+        let mut emitted = rec.audit_next_seq();
         let shared = Arc::new(Mutex::new(rec));
 
         let conn_res = if cfg.session_bus {
@@ -350,18 +350,38 @@ fn run_desktop_linux(
                 }
             }
 
-            if let Ok(rec_guard) = shared.lock()
-                && let Some(new_recs) = rec_guard.audit_log().get(emitted..)
-            {
-                for r in new_recs {
+            if let Ok(rec_guard) = shared.lock() {
+                for r in rec_guard.audit_since(emitted) {
                     audit_sink.emit(r);
                 }
-                emitted = rec_guard.audit_log().len();
+                emitted = rec_guard.audit_next_seq();
             }
         }
 
         ExitCode::SUCCESS
     })
+}
+
+/// Runs the startup reconciliation pass.
+///
+/// Per-device failures are NOT fatal: those devices have already been handled
+/// fail-closed by the reconciler, and exiting here would leave every other device
+/// in whatever state the kernel authorized it at boot (and stop enforcement
+/// entirely under `Restart=on-failure` start limits). Only a failure to enumerate
+/// `/sys/bus/usb/devices` at all is fatal.
+fn initial_enumeration<B: usbguard_sysfs::SysFsBackend>(
+    rec: &mut usbguard_daemon::reconciler::Reconciler<B>,
+) -> Result<(), usbguard_sysfs::SysFsError> {
+    use usbguard_daemon::reconciler::ReconcileMode;
+    match rec.reconcile_all(ReconcileMode::InitialEnumeration, std::time::Instant::now()) {
+        Err(usbguard_sysfs::SysFsError::PartialFailure(detail)) => {
+            eprintln!(
+                "warning: some devices failed initial reconciliation and were deauthorized: {detail}"
+            );
+            Ok(())
+        }
+        other => other,
+    }
 }
 
 fn run_platform(
@@ -420,7 +440,7 @@ fn run_platform(
     let backend = LinuxSysFs::new(&cfg.sysfs_root);
     let mut reconciler = Reconciler::new(backend, policy, daemon_identity, cfg.hide_pii);
 
-    if let Err(err) = reconciler.reconcile_all(ReconcileMode::InitialEnumeration, Instant::now()) {
+    if let Err(err) = initial_enumeration(&mut reconciler) {
         eprintln!("error: initial sysfs enumeration failed: {err}");
         return ExitCode::FAILURE;
     }
@@ -430,7 +450,7 @@ fn run_platform(
 
     sd_notify_ready();
 
-    let mut emitted = reconciler.audit_log().len();
+    let mut emitted = reconciler.audit_next_seq();
     loop {
         match event_loop.next_wakeup() {
             Ok(UEventWakeup::ShutdownSignal) => break,
@@ -493,12 +513,10 @@ fn run_platform(
             }
         }
 
-        if let Some(new_records) = reconciler.audit_log().get(emitted..) {
-            for rec in new_records {
-                audit_sink.emit(rec);
-            }
-            emitted = reconciler.audit_log().len();
+        for rec in reconciler.audit_since(emitted) {
+            audit_sink.emit(rec);
         }
+        emitted = reconciler.audit_next_seq();
     }
 
     ExitCode::SUCCESS

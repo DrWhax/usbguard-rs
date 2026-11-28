@@ -42,12 +42,12 @@ fn prop_unmatched_interface_never_bypasses_exact_or_subset() {
         let mut patterns = Vec::with_capacity(n);
         for _ in 0..n {
             let c = classes[rng.next_range(classes.len() - 1)]; // never 0xff
-            let s = if rng.next() % 3 == 0 {
+            let s = if rng.next().is_multiple_of(3) {
                 None
             } else {
                 Some((rng.next_u8()) % 4)
             };
-            let p = if s.is_none() || rng.next() % 3 == 0 {
+            let p = if s.is_none() || rng.next().is_multiple_of(3) {
                 None
             } else {
                 Some((rng.next_u8()) % 4)
@@ -100,7 +100,7 @@ fn prop_exact_match_is_permutation_invariant() {
             targets.push(UsbInterfaceClass::new(c, s, p));
             patterns.push(InterfacePattern {
                 class: c,
-                subclass: if rng.next() % 2 == 0 { Some(s) } else { None },
+                subclass: if rng.next().is_multiple_of(2) { Some(s) } else { None },
                 protocol: None,
             });
         }

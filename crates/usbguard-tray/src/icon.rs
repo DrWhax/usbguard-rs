@@ -94,13 +94,11 @@ pub fn shield_icon_rgba(has_blocked: bool) -> Vec<u8> {
 pub fn shield_icon_argb32(has_blocked: bool) -> Vec<u8> {
     let rgba = shield_icon_rgba(has_blocked);
     let mut argb = Vec::with_capacity(rgba.len());
-    for chunk in rgba.chunks_exact(4) {
-        if let [r, g, b, a] = *chunk {
-            argb.push(a);
-            argb.push(r);
-            argb.push(g);
-            argb.push(b);
-        }
+    for &[r, g, b, a] in rgba.as_chunks::<4>().0 {
+        argb.push(a);
+        argb.push(r);
+        argb.push(g);
+        argb.push(b);
     }
     argb
 }

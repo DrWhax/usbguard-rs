@@ -46,14 +46,74 @@ impl VarlinkAcl {
     }
 }
 
-/// Binds a Unix socket at `path` (removing any stale socket) with mode `0o660` (or `0o666` when
-/// per-peer `SO_PEERCRED`/`SO_PEERGROUPS` enforces access control).
+/// Total wall-clock budget for one client to send its request and receive the reply.
+const CLIENT_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Maximum number of (most recent) audit records returned by `GetAuditLog`.
+pub const MAX_AUDIT_RECORDS_PER_RESPONSE: usize = 256;
+
+/// Binds a Unix socket at `path` with mode `0o666`; access control is enforced per peer
+/// via kernel `SO_PEERCRED`/`SO_PEERGROUPS` before any request bytes are read.
+///
+/// Hardening against path races:
+/// - The parent directory must be owned by root or by the daemon's own UID, and must
+///   not be group/world-writable unless it has the sticky bit (as `/tmp` does), so no
+///   other user can swap the socket for a symlink between `bind()` and `chmod()`.
+/// - An existing entry at `path` is only removed if it is a socket; anything else
+///   (regular file, symlink, directory) is refused rather than deleted.
 pub fn bind_varlink_socket(path: &Path) -> Result<UnixListener, std::io::Error> {
-    if path.exists() {
-        let _ = fs::remove_file(path);
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_meta = fs::metadata(parent)?;
+    let self_uid = fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0);
+    if parent_meta.uid() != 0 && parent_meta.uid() != self_uid {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "varlink socket directory {} is owned by another user (uid {})",
+                parent.display(),
+                parent_meta.uid()
+            ),
+        ));
     }
+    let mode = parent_meta.mode();
+    let sticky = mode & 0o1000 != 0;
+    if mode & 0o022 != 0 && !sticky {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "varlink socket directory {} is group/world-writable without the sticky bit",
+                parent.display()
+            ),
+        ));
+    }
+
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => fs::remove_file(path)?,
+        Ok(_) => {
+            return Err(Error::new(
+                ErrorKind::AlreadyExists,
+                format!("{} exists and is not a socket; refusing to remove it", path.display()),
+            ));
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
     let listener = UnixListener::bind(path)?;
-    // Socket connects are gated by kernel `SO_PEERCRED` + `SO_PEERGROUPS` inside `handle_stream`.
+    // Re-verify the path is still our socket before chmod (chmod follows symlinks).
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_socket() {
+        return Err(Error::other(format!(
+            "{} was replaced after bind",
+            path.display()
+        )));
+    }
     fs::set_permissions(path, fs::Permissions::from_mode(0o666))?;
     Ok(listener)
 }
@@ -67,9 +127,13 @@ pub fn handle_varlink_stream<B: SysFsBackend>(
     load_opts: PolicyLoadOptions,
     now: Instant,
 ) -> Result<(), std::io::Error> {
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let start = Instant::now();
+    let deadline = start.checked_add(CLIENT_DEADLINE).unwrap_or(start);
+    stream.set_read_timeout(Some(CLIENT_DEADLINE))?;
+    stream.set_write_timeout(Some(CLIENT_DEADLINE))?;
 
+    // Authenticate BEFORE reading any request bytes: unauthorized peers are dropped
+    // immediately and can never occupy the (single-threaded) event loop.
     let creds = match get_peer_credentials(stream) {
         Ok(c) => c,
         Err(e) => {
@@ -78,8 +142,13 @@ pub fn handle_varlink_stream<B: SysFsBackend>(
             return Ok(());
         }
     };
+    if !acl.can_read(&creds) {
+        let resp = encode_error_response("org.usbguardrs.PermissionDenied", "access denied");
+        let _ = stream.write_all(&resp);
+        return Ok(());
+    }
 
-    let raw = match read_nul_framed(stream) {
+    let raw = match read_nul_framed_until(stream, deadline) {
         Ok(bytes) => bytes,
         Err(msg) => {
             let resp = encode_error_response("org.varlink.service.InvalidParameter", &msg);
@@ -98,6 +167,14 @@ pub fn handle_varlink_stream<B: SysFsBackend>(
     };
 
     let resp = dispatch_varlink(&method, &creds, reconciler, acl, policy_path, load_opts, now);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "varlink client deadline exceeded",
+        ));
+    }
+    stream.set_write_timeout(Some(remaining))?;
     stream.write_all(&resp)?;
     stream.flush()
 }
@@ -134,7 +211,11 @@ pub fn dispatch_varlink<B: SysFsBackend>(
                 return encode_error_response("org.usbguardrs.PermissionDenied", "read access denied");
             }
             let mut arr = String::from("{\"records\":[");
-            for (idx, rec) in reconciler.audit_log().iter().enumerate() {
+            let all = reconciler.audit_log();
+            let recent = all
+                .get(all.len().saturating_sub(MAX_AUDIT_RECORDS_PER_RESPONSE)..)
+                .unwrap_or(&[]);
+            for (idx, rec) in recent.iter().enumerate() {
                 if idx > 0 {
                     arr.push(',');
                 }
@@ -230,10 +311,26 @@ pub fn dispatch_varlink<B: SysFsBackend>(
     }
 }
 
+#[cfg(test)]
 fn read_nul_framed(stream: &mut UnixStream) -> Result<Vec<u8>, String> {
+    let now = Instant::now();
+    read_nul_framed_until(stream, now.checked_add(CLIENT_DEADLINE).unwrap_or(now))
+}
+
+/// Reads one NUL-terminated frame, enforcing a TOTAL deadline across all reads
+/// (a per-`read()` timeout alone lets a client trickle one byte every few seconds
+/// and hold the connection for days).
+fn read_nul_framed_until(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>, String> {
     let mut buf = Vec::with_capacity(256);
     let mut byte = [0u8; 1];
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(String::from("varlink client deadline exceeded"));
+        }
+        stream
+            .set_read_timeout(Some(remaining))
+            .map_err(|e| format!("set_read_timeout failed: {e}"))?;
         let n = stream
             .read(&mut byte)
             .map_err(|e| format!("read failed: {e}"))?;
@@ -279,6 +376,21 @@ pub async fn run_async_varlink<B: SysFsBackend + Send + 'static>(
 
     loop {
         let (mut stream, _) = listener.accept().await?;
+        // Authenticate before taking a connection slot, so unauthorized local users
+        // cannot exhaust the slots and lock legitimate clients out.
+        let creds = match get_peer_credentials_fd(stream.as_raw_fd()) {
+            Ok(c) if acl.can_read(&c) => c,
+            Ok(_) => {
+                let resp = encode_error_response("org.usbguardrs.PermissionDenied", "access denied");
+                let _ = tokio::time::timeout(Duration::from_secs(1), stream.write_all(&resp)).await;
+                continue;
+            }
+            Err(e) => {
+                let resp = encode_error_response("org.usbguardrs.AuthError", &e.to_string());
+                let _ = tokio::time::timeout(Duration::from_secs(1), stream.write_all(&resp)).await;
+                continue;
+            }
+        };
         if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CLIENTS {
             active.fetch_sub(1, Ordering::AcqRel);
             let resp = encode_error_response("org.usbguardrs.Busy", "too many concurrent clients");
@@ -292,16 +404,7 @@ pub async fn run_async_varlink<B: SysFsBackend + Send + 'static>(
         let policy_path = policy_path.clone();
 
         tokio::task::spawn(async move {
-            let io_result = tokio::time::timeout(Duration::from_secs(5), async {
-                let creds = match get_peer_credentials_fd(stream.as_raw_fd()) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        let resp = encode_error_response("org.usbguardrs.AuthError", &e.to_string());
-                        let _ = stream.write_all(&resp).await;
-                        return;
-                    }
-                };
-
+            let io_result = tokio::time::timeout(CLIENT_DEADLINE, async {
                 let mut buf = Vec::with_capacity(256);
                 let mut byte = [0u8; 1];
                 loop {
@@ -423,5 +526,48 @@ mod tests {
         let resp = read_nul_framed(&mut client).unwrap();
         let text = String::from_utf8(resp).unwrap();
         assert!(text.contains(r#""rules":[]"#), "got: {text}");
+    }
+
+    #[test]
+    fn unauthorized_peer_is_rejected_before_any_request_bytes_are_read() {
+        let (_client, mut server) = UnixStream::pair().unwrap();
+        let peer_creds = get_peer_credentials(&server).unwrap();
+        if peer_creds.identity.uid == 0 {
+            return; // root is always authorized; nothing to check
+        }
+        let actor = PeerIdentity { uid: 0, gid: 0, pid: 1 };
+        let mut reconciler = Reconciler::new(MockSysFs::new(), Policy::default(), actor, false);
+        // The client never sends anything: an unauthorized peer must not be able to
+        // hold the handler for the read timeout.
+        let started = Instant::now();
+        handle_varlink_stream(
+            &mut server,
+            &mut reconciler,
+            &VarlinkAcl::default(),
+            Path::new("/nonexistent"),
+            PolicyLoadOptions::default(),
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn trickling_client_is_cut_off_by_total_deadline() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            for _ in 0..40 {
+                if client.write_all(b"{").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        });
+        let started = Instant::now();
+        let res = read_nul_framed_until(&mut server, Instant::now() + Duration::from_secs(1));
+        assert!(res.is_err());
+        assert!(started.elapsed() < Duration::from_secs(3), "deadline not enforced");
+        drop(server);
+        let _ = writer.join();
     }
 }

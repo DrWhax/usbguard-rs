@@ -132,4 +132,13 @@ impl SysFsBackend for MockSysFs {
         entry.removed = true;
         Ok(())
     }
+
+    fn block_raw_path(&mut self, sysfs_path: &str) -> Result<(), SysFsError> {
+        let entry = self
+            .devices
+            .get_mut(sysfs_path)
+            .ok_or_else(|| SysFsError::NotFound(sysfs_path.to_owned()))?;
+        entry.raw.authorized = false;
+        Ok(())
+    }
 }

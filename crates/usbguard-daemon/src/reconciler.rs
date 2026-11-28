@@ -10,7 +10,7 @@ use usbguard_core::audit::{AuditRecord, PeerIdentity};
 use usbguard_core::decision::{decide, decide_present};
 use usbguard_core::device::DeviceSnapshot;
 use usbguard_core::hash::DeviceHash;
-use usbguard_core::policy::{Policy, PolicyRule};
+use usbguard_core::policy::{InterfaceAuthorizedDefault, Policy, PolicyRule};
 use usbguard_sysfs::policy_fs::{PolicyLoadOptions, append_permanent_rule};
 use usbguard_sysfs::{SysFsBackend, SysFsError};
 
@@ -22,6 +22,10 @@ pub enum ReconcileMode {
     Runtime,
 }
 
+/// Maximum number of audit records kept in memory. Older records are dropped in
+/// bulk once the cap is reached (they have already been emitted to journald).
+pub const MAX_AUDIT_RECORDS: usize = 4096;
+
 pub struct Reconciler<B: SysFsBackend> {
     backend: B,
     policy: Policy,
@@ -29,6 +33,8 @@ pub struct Reconciler<B: SysFsBackend> {
     daemon_identity: PeerIdentity,
     hide_pii: bool,
     audit_log: Vec<AuditRecord>,
+    /// Absolute sequence number of `audit_log[0]` (records dropped so far).
+    audit_base_seq: usize,
 }
 
 impl<B: SysFsBackend> Reconciler<B> {
@@ -41,6 +47,7 @@ impl<B: SysFsBackend> Reconciler<B> {
             daemon_identity,
             hide_pii,
             audit_log: Vec::new(),
+            audit_base_seq: 0,
         }
     }
 
@@ -59,9 +66,33 @@ impl<B: SysFsBackend> Reconciler<B> {
         &mut self.overrides
     }
 
+    /// Currently retained audit records (bounded by [`MAX_AUDIT_RECORDS`]).
     #[must_use]
     pub fn audit_log(&self) -> &[AuditRecord] {
         &self.audit_log
+    }
+
+    /// Absolute sequence number that the next pushed audit record will receive.
+    #[must_use]
+    pub fn audit_next_seq(&self) -> usize {
+        self.audit_base_seq.saturating_add(self.audit_log.len())
+    }
+
+    /// Retained records with absolute sequence number `>= seq`. Records that were
+    /// already dropped from the bounded window are skipped.
+    #[must_use]
+    pub fn audit_since(&self, seq: usize) -> &[AuditRecord] {
+        let start = seq.saturating_sub(self.audit_base_seq);
+        self.audit_log.get(start..).unwrap_or(&[])
+    }
+
+    fn push_audit(&mut self, record: AuditRecord) {
+        if self.audit_log.len() >= MAX_AUDIT_RECORDS {
+            let drop_n = MAX_AUDIT_RECORDS / 2;
+            self.audit_log.drain(..drop_n);
+            self.audit_base_seq = self.audit_base_seq.saturating_add(drop_n);
+        }
+        self.audit_log.push(record);
     }
 
     /// Sets an in-memory TTL override, records an attributed audit event, and reconciles.
@@ -75,7 +106,7 @@ impl<B: SysFsBackend> Reconciler<B> {
         now: Instant,
     ) -> Result<(), SysFsError> {
         self.overrides.insert(hash, action, reason, ttl, now);
-        self.audit_log.push(AuditRecord {
+        self.push_audit(AuditRecord {
             actor,
             kind: usbguard_core::audit::AuditEventKind::TemporaryOverrideSet {
                 hash: hash.to_string(),
@@ -90,7 +121,7 @@ impl<B: SysFsBackend> Reconciler<B> {
     pub fn reload_policy(&mut self, new_policy: Policy, actor: PeerIdentity, now: Instant) -> Result<(), SysFsError> {
         let rule_count = new_policy.rules.len();
         self.policy = new_policy;
-        self.audit_log.push(AuditRecord {
+        self.push_audit(AuditRecord {
             actor,
             kind: usbguard_core::audit::AuditEventKind::PolicyReloaded {
                 rule_count,
@@ -158,13 +189,26 @@ impl<B: SysFsBackend> Reconciler<B> {
 
     /// Scans all attached USB devices from sysfs and converges them to the policy.
     /// Safe to call at startup and after any netlink `ENOBUFS` overflow.
+    ///
+    /// Never stops early: a failure on one device (unparseable descriptors, I/O
+    /// error, device vanished) is handled fail-closed for THAT device and the pass
+    /// continues, so one hostile device cannot leave the remaining devices in a
+    /// stale (possibly authorized) state. Per-device failures are reported together
+    /// as [`SysFsError::PartialFailure`] after every device has been processed.
     pub fn reconcile_all(&mut self, mode: ReconcileMode, now: Instant) -> Result<(), SysFsError> {
         let _ = self.overrides.prune_expired(now);
         let paths = self.backend.list_device_paths()?;
+        let mut failures: Vec<String> = Vec::new();
         for path in paths {
-            self.reconcile_device(&path, mode, now)?;
+            if let Err(err) = self.reconcile_device(&path, mode, now) {
+                failures.push(format!("{path}: {err}"));
+            }
         }
-        Ok(())
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(SysFsError::PartialFailure(failures.join("; ")))
+        }
     }
 
     /// Zero-I/O check called by periodic timers: reconciles ONLY if at least one
@@ -180,8 +224,12 @@ impl<B: SysFsBackend> Reconciler<B> {
         Ok(false)
     }
 
-    /// Reconciles a single sysfs device path. Fails closed (`reject_raw_path`) if
-    /// reading/parsing descriptors fails on a runtime insertion.
+    /// Reconciles a single sysfs device path.
+    ///
+    /// Fails closed if reading/parsing the device fails: the device is removed
+    /// (`remove = 1`) at runtime, and deauthorized (`authorized = 0`) during initial
+    /// enumeration (where it may have been authorized by the kernel before the daemon
+    /// started). A device that disappears mid-reconciliation is treated as gone.
     pub fn reconcile_device(
         &mut self,
         sysfs_path: &str,
@@ -192,32 +240,69 @@ impl<B: SysFsBackend> Reconciler<B> {
             Ok(d) => d,
             Err(SysFsError::NotFound(_)) => return Ok(()),
             Err(err) => {
-                if mode == ReconcileMode::Runtime {
-                    let _ = self.backend.reject_raw_path(sysfs_path);
-                }
+                self.fail_closed(sysfs_path, mode);
                 return Err(err);
             }
         };
 
+        match self.enforce(sysfs_path, &device, mode, now) {
+            Ok(()) | Err(SysFsError::NotFound(_)) => Ok(()),
+            Err(err) => {
+                if !device.is_controller {
+                    self.fail_closed(sysfs_path, mode);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn fail_closed(&mut self, sysfs_path: &str, mode: ReconcileMode) {
+        let _ = match mode {
+            ReconcileMode::Runtime => self.backend.reject_raw_path(sysfs_path),
+            ReconcileMode::InitialEnumeration => self.backend.block_raw_path(sysfs_path),
+        };
+    }
+
+    /// Effective `interface_authorized_default` written to controllers.
+    ///
+    /// Any rule restricting interfaces (`allow_interfaces`) relies on interfaces being
+    /// created deauthorized: with `all`, the kernel binds drivers (e.g. `usbhid`) on
+    /// every interface the instant the device is authorized, before the daemon can
+    /// deauthorize the blocked ones. Such policies are therefore forced to `none`.
+    fn effective_interface_default(&self) -> InterfaceAuthorizedDefault {
+        if self.policy.rules.iter().any(|r| r.allow_interfaces.is_some()) {
+            InterfaceAuthorizedDefault::None
+        } else {
+            self.policy.defaults.interface_authorized_default
+        }
+    }
+
+    fn enforce(
+        &mut self,
+        sysfs_path: &str,
+        device: &DeviceSnapshot,
+        mode: ReconcileMode,
+        now: Instant,
+    ) -> Result<(), SysFsError> {
         if device.is_controller {
             self.backend.set_controller_defaults(
                 sysfs_path,
                 self.policy.defaults.controller_authorized_default,
-                self.policy.defaults.interface_authorized_default,
+                self.effective_interface_default(),
             )?;
         }
 
         let decision = if device.is_controller {
             match self.overrides.get_active(&device.hash, now) {
-                Some(ov) => decide(&self.policy, &device, Some(&ov)),
-                None => decide_present(&self.policy, &device),
+                Some(ov) => decide(&self.policy, device, Some(&ov)),
+                None => decide_present(&self.policy, device),
             }
         } else {
             match mode {
-                ReconcileMode::InitialEnumeration => decide_present(&self.policy, &device),
+                ReconcileMode::InitialEnumeration => decide_present(&self.policy, device),
                 ReconcileMode::Runtime => {
                     let ov = self.overrides.get_active(&device.hash, now);
-                    decide(&self.policy, &device, ov.as_ref())
+                    decide(&self.policy, device, ov.as_ref())
                 }
             }
         };
@@ -233,9 +318,9 @@ impl<B: SysFsBackend> Reconciler<B> {
         if !skip_keep_controller {
             self.backend.apply_decision(sysfs_path, &decision)?;
         }
-        self.audit_log.push(AuditRecord::device_evaluated(
+        self.push_audit(AuditRecord::device_evaluated(
             self.daemon_identity,
-            &device,
+            device,
             &decision,
             self.hide_pii,
         ));
@@ -252,6 +337,7 @@ mod tests {
     use usbguard_core::hash::compute_parent_path_hash;
     use usbguard_core::policy::{Action, InterfaceMatcher, Policy, PolicyRule};
     use usbguard_core::usb::{DeviceIdPattern, InterfacePattern};
+    use usbguard_sysfs::SysFsError;
     use usbguard_sysfs::mock::MockSysFs;
 
     use super::*;
@@ -513,5 +599,144 @@ mod tests {
         // Reloading policy (which has zero controller rules!) MUST keep usb1 authorized.
         reconciler.reload_policy(Policy::default(), actor, now).unwrap();
         assert!(reconciler.backend().devices.get("/devices/pci0/usb1").unwrap().raw.authorized);
+    }
+
+    fn device(path: &str, port: &str, serial: &str, authorized: bool, desc: Vec<u8>) -> RawSysFsDeviceData {
+        RawSysFsDeviceData {
+            sysfs_path: path.into(),
+            port: port.into(),
+            name: "Dev".into(),
+            serial: serial.into(),
+            connect_type: "hotplug".into(),
+            parent_hash: compute_parent_path_hash("/devices/pci0"),
+            authorized,
+            raw_descriptors: desc,
+        }
+    }
+
+    #[test]
+    fn one_unparseable_device_does_not_stop_reconciliation_and_is_blocked_at_startup() {
+        let mut sysfs = MockSysFs::new();
+        // Sorts first (shortest path) and has an unparseable descriptor blob.
+        sysfs.insert_device(device("/devices/pci0/usb1/1-1", "1-1", "BAD", true, vec![1, 1]));
+        // Authorized by the kernel at boot; policy (implicit block) must still apply.
+        sysfs.insert_device(device(
+            "/devices/pci0/usb1/1-10",
+            "1-10",
+            "KB1",
+            true,
+            composite_yubikey_descriptors(),
+        ));
+        let actor = PeerIdentity { uid: 0, gid: 0, pid: 1 };
+        let mut rec = Reconciler::new(sysfs, Policy::default(), actor, false);
+        let res = rec.reconcile_all(ReconcileMode::InitialEnumeration, Instant::now());
+        assert!(matches!(res, Err(SysFsError::PartialFailure(_))), "got {res:?}");
+
+        let bad = rec.backend().devices.get("/devices/pci0/usb1/1-1").unwrap();
+        assert!(!bad.raw.authorized, "unparseable device must be deauthorized");
+        let later = rec.backend().devices.get("/devices/pci0/usb1/1-10").unwrap();
+        assert!(!later.raw.authorized, "devices after the bad one must still be reconciled");
+    }
+
+    #[test]
+    fn allow_interfaces_cannot_be_bypassed_via_alternate_setting_order() {
+        let mut d = vec![
+            18u8, 1, 0, 2, 0, 0, 0, 64, 0x50, 0x10, 0x07, 0x04, 0, 5, 1, 2, 3, 1,
+        ];
+        d.extend_from_slice(&[9, 2, 27, 0, 1, 1, 0, 0x80, 50]);
+        // Interface 0 alt 1 = CCID listed FIRST, interface 0 alt 0 = HID keyboard second.
+        d.extend_from_slice(&[9, 4, 0, 1, 0, 0x0b, 0, 0, 0]);
+        d.extend_from_slice(&[9, 4, 0, 0, 0, 0x03, 1, 1, 0]);
+
+        let mut sysfs = MockSysFs::new();
+        sysfs.insert_device(device("/devices/pci0/usb1/1-1", "1-1", "12345678", false, d));
+        let policy = Policy {
+            rules: vec![PolicyRule {
+                id: "yubikey-ccid-only".into(),
+                action: Action::Allow,
+                device_id: Some(DeviceIdPattern::new(Some(0x1050), Some(0x0407)).unwrap()),
+                name: None,
+                serial: Some("12345678".into()),
+                hash: None,
+                parent_hash: None,
+                via_port: None,
+                connect_type: None,
+                interfaces: Some(InterfaceMatcher::Exact(vec![
+                    InterfacePattern::parse("03:01:01").unwrap(),
+                    InterfacePattern::parse("0b:00:00").unwrap(),
+                ])),
+                allow_interfaces: Some(vec![InterfacePattern::parse("0b:00:00").unwrap()]),
+            }],
+            ..Policy::default()
+        };
+        let actor = PeerIdentity { uid: 0, gid: 0, pid: 1 };
+        let mut rec = Reconciler::new(sysfs, policy, actor, false);
+        rec.reconcile_all(ReconcileMode::Runtime, Instant::now()).unwrap();
+        let entry = rec.backend().devices.get("/devices/pci0/usb1/1-1").unwrap();
+        assert_eq!(
+            entry.interface_auth.get(&0),
+            Some(&false),
+            "interface 0 has a HID keyboard altsetting and must stay deauthorized"
+        );
+    }
+
+    #[test]
+    fn allow_interfaces_rules_force_interface_authorized_default_none() {
+        let mut hub_desc = vec![
+            18, 1, 0x00, 0x02, 0x09, 0x00, 0x01, 64, 0x6b, 0x1d, 0x02, 0x00, 0x00, 0x06, 0, 0, 0,
+            1,
+        ];
+        hub_desc.extend_from_slice(&[9, 2, 18, 0, 1, 1, 0, 0xe0, 0]);
+        hub_desc.extend_from_slice(&[9, 4, 0, 0, 1, 0x09, 0x00, 0x00, 0]);
+        let mut sysfs = MockSysFs::new();
+        sysfs.insert_device(device("/devices/pci0/usb1", "usb1", "0000:00:14.0", true, hub_desc));
+
+        let mut policy = Policy::default();
+        policy.defaults.interface_authorized_default =
+            usbguard_core::policy::InterfaceAuthorizedDefault::All;
+        policy.rules.push(PolicyRule {
+            id: "r".into(),
+            action: Action::Allow,
+            device_id: None,
+            name: None,
+            serial: None,
+            hash: None,
+            parent_hash: None,
+            via_port: None,
+            connect_type: None,
+            interfaces: None,
+            allow_interfaces: Some(vec![InterfacePattern::parse("0b:00:00").unwrap()]),
+        });
+        let actor = PeerIdentity { uid: 0, gid: 0, pid: 1 };
+        let mut rec = Reconciler::new(sysfs, policy, actor, false);
+        rec.reconcile_all(ReconcileMode::InitialEnumeration, Instant::now()).unwrap();
+        let ctrl = rec.backend().devices.get("/devices/pci0/usb1").unwrap();
+        assert_eq!(
+            ctrl.controller_interface_default,
+            Some(usbguard_core::policy::InterfaceAuthorizedDefault::None)
+        );
+    }
+
+    #[test]
+    fn audit_log_is_bounded_and_sequence_numbers_stay_monotonic() {
+        let mut sysfs = MockSysFs::new();
+        sysfs.insert_device(device(
+            "/devices/pci0/usb1/1-1",
+            "1-1",
+            "S",
+            false,
+            composite_yubikey_descriptors(),
+        ));
+        let actor = PeerIdentity { uid: 0, gid: 0, pid: 1 };
+        let mut rec = Reconciler::new(sysfs, Policy::default(), actor, false);
+        let now = Instant::now();
+        let mut seen = 0usize;
+        for _ in 0..(MAX_AUDIT_RECORDS * 3) {
+            rec.reconcile_all(ReconcileMode::Runtime, now).unwrap();
+            seen = seen.saturating_add(rec.audit_since(seen).len());
+            assert_eq!(seen, rec.audit_next_seq());
+        }
+        assert!(rec.audit_log().len() <= MAX_AUDIT_RECORDS);
+        assert_eq!(rec.audit_next_seq(), MAX_AUDIT_RECORDS * 3);
     }
 }

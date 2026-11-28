@@ -50,7 +50,7 @@ impl Default for PolicyDefaults {
     fn default() -> Self {
         Self {
             controller_authorized_default: ControllerAuthorizedDefault::None,
-            interface_authorized_default: InterfaceAuthorizedDefault::All,
+            interface_authorized_default: InterfaceAuthorizedDefault::None,
             implicit_action: Action::Block,
             present_device_action: PresentAction::ApplyPolicy,
             present_controller_action: PresentAction::Keep,

@@ -27,8 +27,7 @@ use usbguard_core::uevent::{parse_netlink_uevent, parse_sysfs_uevent_file, valid
 
 use crate::{SysFsBackend, SysFsError, UEventWakeup};
 
-const O_NOFOLLOW: i32 = 0x20000;
-const O_CLOEXEC: i32 = 0x80000;
+use crate::oflags::{O_CLOEXEC, O_NOFOLLOW};
 
 const AF_NETLINK: c_int = 16;
 const SOCK_DGRAM: c_int = 2;
@@ -227,9 +226,20 @@ impl LinuxSysFs {
             .write(true)
             .custom_flags(O_NOFOLLOW | O_CLOEXEC)
             .open(&p)
-            .map_err(|e| SysFsError::Io(format!("{}: {e}", p.display())))?;
+            .map_err(|e| Self::map_write_error(&p, &e))?;
         f.write_all(value.as_bytes())
-            .map_err(|e| SysFsError::Io(format!("{}: {e}", p.display())))
+            .map_err(|e| Self::map_write_error(&p, &e))
+    }
+
+    /// Maps "device vanished" errors (`ENOENT`, `ENODEV`) to `NotFound` so a device
+    /// unplugged mid-reconciliation is treated as gone rather than as a hard failure.
+    fn map_write_error(p: &Path, e: &std::io::Error) -> SysFsError {
+        const ENODEV: i32 = 19;
+        if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(ENODEV) {
+            SysFsError::NotFound(p.display().to_string())
+        } else {
+            SysFsError::Io(format!("{}: {e}", p.display()))
+        }
     }
 
     fn compute_parent_hash(&self, dev_dir: &Path) -> Result<DeviceHash, SysFsError> {
@@ -377,15 +387,13 @@ impl SysFsBackend for LinuxSysFs {
                         let Ok(iface_num) = u8::from_str_radix(num_str.trim(), 16) else {
                             continue;
                         };
-                        if let Some(id) = decision
-                            .interface_decisions
-                            .iter()
-                            .find(|d| d.interface_number == iface_num)
-                        {
-                            let val = if id.authorized { "1" } else { "0" };
-                            if p.join("authorized").exists() {
-                                Self::write_attr(&p, "authorized", val)?;
-                            }
+                        // Fail closed: an interface is authorized only when the decision
+                        // explicitly allows it. Interfaces with no decision entry (or any
+                        // denying entry for the same number) are deauthorized.
+                        let authorized = decision.interface_authorized(iface_num);
+                        let val = if authorized { "1" } else { "0" };
+                        if p.join("authorized").exists() {
+                            Self::write_attr(&p, "authorized", val)?;
                         }
                     }
                 }
@@ -397,6 +405,11 @@ impl SysFsBackend for LinuxSysFs {
     fn reject_raw_path(&mut self, sysfs_path: &str) -> Result<(), SysFsError> {
         let dir = self.resolve_device_dir(sysfs_path)?;
         Self::write_attr(&dir, "remove", "1")
+    }
+
+    fn block_raw_path(&mut self, sysfs_path: &str) -> Result<(), SysFsError> {
+        let dir = self.resolve_device_dir(sysfs_path)?;
+        Self::write_attr(&dir, "authorized", "0")
     }
 }
 

@@ -12,6 +12,37 @@ pub mod policy_fs;
 
 use std::fmt;
 
+/// Linux `open(2)` flag values. These differ between architectures: on x86/x86_64
+/// `O_NOFOLLOW` is `0o400000`, but on arm/aarch64/powerpc it is `0o100000` (where
+/// `0o400000` means `O_LARGEFILE` / `O_DIRECT`). A hard-coded x86 value silently
+/// disables symlink protection on aarch64.
+pub mod oflags {
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))]
+    pub const O_NOFOLLOW: i32 = 0o100_000;
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "s390x"))]
+    pub const O_NOFOLLOW: i32 = 0o400_000;
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "s390x"
+    )))]
+    compile_error!("usbguard-sysfs: O_NOFOLLOW value not known for this target architecture");
+
+    /// `O_CLOEXEC` (`0o2000000`) is identical on all architectures listed above.
+    pub const O_CLOEXEC: i32 = 0o2_000_000;
+}
+
 use usbguard_core::decision::DeviceDecision;
 use usbguard_core::device::DeviceSnapshot;
 use usbguard_core::policy::{ControllerAuthorizedDefault, InterfaceAuthorizedDefault};
@@ -37,6 +68,9 @@ pub enum SysFsError {
     Io(String),
     InvalidDevice(String),
     UnsupportedPlatform,
+    /// A full reconciliation pass completed, but some devices failed and were
+    /// handled fail-closed (deauthorized or removed). The pass itself did not abort.
+    PartialFailure(String),
 }
 
 impl fmt::Display for SysFsError {
@@ -74,4 +108,9 @@ pub trait SysFsBackend {
 
     /// Fail-closed device removal (`remove = 1`) when descriptor parsing fails.
     fn reject_raw_path(&mut self, sysfs_path: &str) -> Result<(), SysFsError>;
+
+    /// Fail-closed deauthorization (`authorized = 0`) of a device that could not be
+    /// read or parsed. Used where removing the device would be too disruptive
+    /// (initial enumeration) but leaving it authorized would be a bypass.
+    fn block_raw_path(&mut self, sysfs_path: &str) -> Result<(), SysFsError>;
 }

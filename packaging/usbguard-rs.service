@@ -12,6 +12,9 @@ Restart=on-failure
 
 # Strict systemd hardening (no custom fork/PID file/umask/seccomp needed in binary)
 UMask=0077
+# Provides a root-owned /run/usbguard-rs for an optional --varlink socket.
+RuntimeDirectory=usbguard-rs
+RuntimeDirectoryMode=0755
 NoNewPrivileges=yes
 AmbientCapabilities=
 CapabilityBoundingSet=CAP_AUDIT_WRITE

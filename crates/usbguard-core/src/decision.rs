@@ -27,6 +27,53 @@ pub struct DeviceDecision {
     pub interface_decisions: Vec<InterfaceDecision>,
 }
 
+impl DeviceDecision {
+    #[must_use]
+    fn collapsed(mut self) -> Self {
+        self.interface_decisions = collapse_by_interface_number(self.interface_decisions);
+        self
+    }
+
+    /// Returns whether interface `interface_number` may be authorized.
+    ///
+    /// Fails closed: `false` when no decision exists for that number, or when ANY
+    /// decision entry for that number denies it.
+    #[must_use]
+    pub fn interface_authorized(&self, interface_number: u8) -> bool {
+        let mut found = false;
+        for d in &self.interface_decisions {
+            if d.interface_number == interface_number {
+                if !d.authorized {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        found
+    }
+}
+
+/// Collapses per-descriptor decisions into exactly one decision per `bInterfaceNumber`.
+///
+/// A device can list several descriptors with the same interface number (alternate
+/// settings, or multiple configurations). The kernel binds drivers on whichever
+/// altsetting is current, which need not be the first one listed, so an interface
+/// is authorized only if EVERY descriptor sharing its number is authorized.
+fn collapse_by_interface_number(decisions: Vec<InterfaceDecision>) -> Vec<InterfaceDecision> {
+    let mut out: Vec<InterfaceDecision> = Vec::with_capacity(decisions.len());
+    for d in decisions {
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|e| e.interface_number == d.interface_number)
+        {
+            existing.authorized = existing.authorized && d.authorized;
+        } else {
+            out.push(d);
+        }
+    }
+    out
+}
+
 /// Read-only view of an active, unexpired in-memory temporary override.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveOverride {
@@ -58,7 +105,8 @@ pub fn decide(
                     authorized: allow,
                 })
                 .collect(),
-        };
+        }
+        .collapsed();
     }
 
     for rule in &policy.rules {
@@ -87,7 +135,8 @@ pub fn decide(
                     rule_id: rule.id.clone(),
                 },
                 interface_decisions,
-            };
+            }
+            .collapsed();
         }
     }
 
@@ -104,6 +153,7 @@ pub fn decide(
             })
             .collect(),
     }
+    .collapsed()
 }
 
 /// Evaluates startup policy for a device already attached during initial enumeration.
@@ -115,8 +165,8 @@ pub fn decide_present(policy: &Policy, device: &DeviceSnapshot) -> DeviceDecisio
         policy.defaults.present_device_action
     };
 
-    match mode {
-        PresentAction::ApplyPolicy => decide(policy, device, None),
+    let decision = match mode {
+        PresentAction::ApplyPolicy => return decide(policy, device, None),
         PresentAction::Keep => DeviceDecision {
             action: if device.authorized {
                 Action::Allow
@@ -157,5 +207,6 @@ pub fn decide_present(policy: &Policy, device: &DeviceSnapshot) -> DeviceDecisio
                 })
                 .collect(),
         },
-    }
+    };
+    decision.collapsed()
 }

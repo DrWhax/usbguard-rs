@@ -137,30 +137,64 @@ fn run_egui_window(transport: &DaemonTransport, wm: WindowManager, popup_only: b
 /// Lightweight Linux menubar host (`--start-hidden`): keeps the StatusNotifierItem tray
 /// active with zero GPU/Wayland surface overhead, and spawns `usbguard-tray --popup`
 /// on demand when clicked (ideal for Niri, Hyprland, Sway, Waybar, and KDE).
+enum InstanceLockError {
+    AlreadyRunning,
+    Unavailable(String),
+}
+
+fn acquire_instance_lock() -> Result<std::fs::File, InstanceLockError> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    // No O_NOFOLLOW needed: the directory was verified to be private (0700, ours).
+
+    let runtime_dir = env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| InstanceLockError::Unavailable(String::from("XDG_RUNTIME_DIR is not set")))?;
+    let meta = std::fs::metadata(&runtime_dir)
+        .map_err(|e| InstanceLockError::Unavailable(format!("{}: {e}", runtime_dir.display())))?;
+    let self_uid = std::fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(u32::MAX);
+    if meta.uid() != self_uid || meta.permissions().mode() & 0o077 != 0 {
+        return Err(InstanceLockError::Unavailable(format!(
+            "{} is not a private per-user directory",
+            runtime_dir.display()
+        )));
+    }
+    let lock_path = runtime_dir.join("usbguard-tray.lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|e| InstanceLockError::Unavailable(format!("{}: {e}", lock_path.display())))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(InstanceLockError::AlreadyRunning),
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(InstanceLockError::Unavailable(format!("{}: {e}", lock_path.display())))
+        }
+    }
+}
+
 fn run_tray_host_linux(transport: &DaemonTransport, wm: WindowManager) -> ExitCode {
-    use std::os::linux::net::SocketAddrExt;
-    use std::os::unix::net::{SocketAddr, UnixListener};
     use std::process::{Child, Command};
     use std::time::Duration;
 
     use crate::client::DaemonEvent;
     use crate::wm::try_focus_existing_popup;
 
-    // Single-instance guard using a kernel-managed Linux abstract socket (auto-cleaned on exit).
-    let lock_name = format!(
-        "org.usbguardrs.tray.{}",
-        env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| String::from("user"))
-    );
-    let _instance_lock = match SocketAddr::from_abstract_name(lock_name.as_bytes())
-        .and_then(|addr| UnixListener::bind_addr(&addr))
-    {
-        Ok(listener) => listener,
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+    // Single-instance guard: an exclusive `flock` on a file inside the per-user
+    // `$XDG_RUNTIME_DIR` (mode 0700). Unlike an abstract socket name (a namespace
+    // shared by every local user), another user cannot pre-claim this lock and make
+    // the victim's tray exit silently. The kernel drops the lock when we exit.
+    let _instance_lock = match acquire_instance_lock() {
+        Ok(lock) => lock,
+        Err(InstanceLockError::AlreadyRunning) => {
             eprintln!("usbguard-tray is already running in this session; exiting duplicate instance");
             return ExitCode::SUCCESS;
         }
-        Err(_) => {
-            // Non-fatal if abstract sockets are restricted; continue normally.
+        Err(InstanceLockError::Unavailable(reason)) => {
+            eprintln!("warning: single-instance lock unavailable ({reason}); opening popup window directly");
             return run_egui_window(transport, wm, false);
         }
     };

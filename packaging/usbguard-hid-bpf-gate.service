@@ -1,0 +1,24 @@
+[Unit]
+Description=usbguard-rs HID probe gate (bind HID drivers only after the HID-BPF keyboard guard is attached)
+Documentation=file:///usr/share/doc/usbguard-rs/security.md
+# Must be active before usbguard-rs authorizes any USB device, so no newly authorized
+# HID interface can bind hid-input (and inject keystrokes) before its guard exists.
+DefaultDependencies=no
+Wants=sys-fs-bpf.mount
+After=sys-fs-bpf.mount systemd-udevd.service
+Before=usbguard-rs.service usbguard-rs-desktop.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Skip (instead of failing every HID device) on kernels without HID-BPF struct_ops.
+ExecCondition=/usr/bin/usbguard-hid-bpf supported
+# `gate on` creates /run/usbguard-hid-bpf/gate (activating the udev rule), sets
+# /sys/bus/hid/drivers_autoprobe=0, and guards HID devices that are already present.
+ExecStart=/usr/bin/usbguard-hid-bpf gate on
+# `gate off` restores drivers_autoprobe=1 and binds anything left unbound.
+ExecStop=/usr/bin/usbguard-hid-bpf gate off
+
+[Install]
+WantedBy=sysinit.target

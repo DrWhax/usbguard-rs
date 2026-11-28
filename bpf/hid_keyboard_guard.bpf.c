@@ -15,6 +15,10 @@
 #define HID_MAX_DESCRIPTOR_SIZE 4096
 #define HID_MAX_ITEMS           512
 
+#ifndef barrier_var
+#define barrier_var(var) asm volatile("" : "+r"(var))
+#endif
+
 struct list_head {
     struct list_head *next;
     struct list_head *prev;
@@ -63,6 +67,102 @@ struct hid_bpf_ops {
 extern __u8 *hid_bpf_get_data(struct hid_bpf_ctx *ctx, unsigned int offset,
                               const unsigned long sz) __ksym;
 
+/* Verifier-friendly descriptor accessors: the explicit range check plus the
+ * power-of-two mask let the verifier prove every access stays inside the
+ * HID_MAX_DESCRIPTOR_SIZE buffer returned by hid_bpf_get_data(). */
+/* `barrier_var()` stops clang from folding several accesses into one shared
+ * `data + pos` pointer with constant offsets (e.g. `*(r8 + 1)`): the verifier cannot
+ * relate such a pointer to a later bounds check and rejects the program. */
+static __always_inline __u8 rd8(const __u8 *data, __u32 off)
+{
+    if (off >= HID_MAX_DESCRIPTOR_SIZE)
+        return 0;
+    __u32 idx = off;
+    barrier_var(idx);
+    idx &= HID_MAX_DESCRIPTOR_SIZE - 1;
+    return data[idx];
+}
+
+static __always_inline void wr8(__u8 *data, __u32 off, __u8 v)
+{
+    if (off >= HID_MAX_DESCRIPTOR_SIZE)
+        return;
+    __u32 idx = off;
+    barrier_var(idx);
+    idx &= HID_MAX_DESCRIPTOR_SIZE - 1;
+    data[idx] = v;
+}
+
+struct scan_ctx {
+    __u8 *data;
+    __u32 len;
+    __u32 pos;
+};
+
+/* One HID item per call. Driven by bpf_loop() so the verifier checks this body once
+ * instead of unrolling HID_MAX_ITEMS iterations (which exceeds its complexity limit).
+ *
+ * Keyboard/Keypad usages can be declared in two ways, and both are neutralized:
+ *   1. Global Usage Page (1, 2 or 4 byte payload) == 0x0007  -> 0x00FF
+ *   2. Extended (4-byte) Local Usage / Usage Minimum / Usage Maximum whose high
+ *      16 bits carry the page (0x0007xxxx)              -> 0x00FFxxxx
+ *      (the kernel honors the embedded page even with no Usage Page item at all) */
+static long scan_item(__u64 index, void *arg)
+{
+    struct scan_ctx *c = arg;
+    __u8 *data = c->data;
+    __u32 len = c->len;
+    __u32 pos = c->pos;
+
+    if (pos >= len)
+        return 1; /* done */
+
+    __u8 header = rd8(data, pos);
+
+    // Long item: 0xFE <data_len> <long_item_tag> <payload...>
+    if (header == 0xFE) {
+        if (pos + 2 >= len) {
+            c->pos = len;
+            return 1;
+        }
+        c->pos = pos + 3 + (__u32)rd8(data, pos + 1);
+        return 0;
+    }
+
+    __u8 size_code = header & 0x03;
+    __u32 payload_len = (size_code == 3) ? 4 : size_code;
+    __u8 tag_type = header & 0xFC;
+
+    if (pos + payload_len >= len) {
+        // Truncated final item: nothing more for the kernel to parse either.
+        c->pos = len;
+        return 1;
+    }
+
+    if (tag_type == 0x04) {
+        // Global Usage Page (tag 0, type Global).
+        if (payload_len == 1) {
+            if (rd8(data, pos + 1) == 0x07)
+                wr8(data, pos + 1, 0xFF);
+        } else if (payload_len == 2) {
+            if (rd8(data, pos + 1) == 0x07 && rd8(data, pos + 2) == 0x00)
+                wr8(data, pos + 1, 0xFF);
+        } else if (payload_len == 4) {
+            if (rd8(data, pos + 1) == 0x07 && rd8(data, pos + 2) == 0x00 &&
+                rd8(data, pos + 3) == 0x00 && rd8(data, pos + 4) == 0x00)
+                wr8(data, pos + 1, 0xFF);
+        }
+    } else if ((tag_type == 0x08 || tag_type == 0x18 || tag_type == 0x28) && payload_len == 4) {
+        // Local Usage (0x08), Usage Minimum (0x18), Usage Maximum (0x28) with a
+        // 32-bit extended usage: bytes 3..4 (little endian) are the usage page.
+        if (rd8(data, pos + 3) == 0x07 && rd8(data, pos + 4) == 0x00)
+            wr8(data, pos + 3, 0xFF);
+    }
+
+    c->pos = pos + 1 + payload_len;
+    return 0;
+}
+
 SEC("struct_ops/hid_rdesc_fixup")
 int BPF_PROG(usbguard_rdesc_fixup, struct hid_bpf_ctx *hctx)
 {
@@ -78,39 +178,23 @@ int BPF_PROG(usbguard_rdesc_fixup, struct hid_bpf_ctx *hctx)
     if (!data)
         return 0;
 
-    // Bounded HID 1.11 item-by-item scan: rewrites only Global Usage Page items
-    // selecting Keyboard/Keypad (0x0007) to Vendor-Defined (0x00FF).
-    __u32 pos = 0;
-    for (__u32 step = 0; step < HID_MAX_ITEMS; step++) {
-        if (pos >= len || pos >= HID_MAX_DESCRIPTOR_SIZE)
-            break;
+    struct scan_ctx c = { .data = data, .len = len, .pos = 0 };
+    long n = bpf_loop(HID_MAX_ITEMS, scan_item, &c, 0);
 
-        __u8 header = data[pos];
-
-        // Long item: 0xFE <data_len> <long_item_tag> <payload...>
-        if (header == 0xFE) {
-            if (pos + 2 >= len || pos + 2 >= HID_MAX_DESCRIPTOR_SIZE)
-                break;
-            __u32 lsize = data[pos + 1];
-            pos += 3 + lsize;
-            continue;
-        }
-
-        __u8 size_code = header & 0x03;
-        __u32 payload_len = (size_code == 3) ? 4 : size_code;
-
-        // Global Usage Page: tag=0x0, type=Global(0x1) -> (header & 0xFC) == 0x04
-        if ((header & 0xFC) == 0x04) {
-            if (payload_len == 1 && pos + 1 < len && pos + 1 < HID_MAX_DESCRIPTOR_SIZE) {
-                if (data[pos + 1] == 0x07)
-                    data[pos + 1] = 0xFF;
-            } else if (payload_len == 2 && pos + 2 < len && pos + 2 < HID_MAX_DESCRIPTOR_SIZE) {
-                if (data[pos + 1] == 0x07 && data[pos + 2] == 0x00)
-                    data[pos + 1] = 0xFF;
-            }
-        }
-
-        pos += 1 + payload_len;
+    // Fail closed: if the descriptor has more items than we inspected (or bpf_loop
+    // failed), replace it with an inert vendor-defined descriptor so a keyboard
+    // collection cannot be hidden past the scan limit:
+    // Usage Page (Vendor 0xFF00), Usage (1), Collection (Application), End Collection.
+    if (n < 0 || c.pos < len) {
+        wr8(data, 0, 0x06);
+        wr8(data, 1, 0x00);
+        wr8(data, 2, 0xFF);
+        wr8(data, 3, 0x09);
+        wr8(data, 4, 0x01);
+        wr8(data, 5, 0xA1);
+        wr8(data, 6, 0x01);
+        wr8(data, 7, 0xC0);
+        return 8;
     }
 
     return 0;
