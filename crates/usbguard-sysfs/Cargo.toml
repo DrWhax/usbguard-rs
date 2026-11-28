@@ -8,7 +8,7 @@ description = "Thin Linux SysFS and NETLINK_KOBJECT_UEVENT boundary with in-memo
 
 [dependencies]
 usbguard-core = { path = "../usbguard-core" }
-tokio = { version = "1", features = ["net"], optional = true }
+tokio = { version = "1", features = ["net", "rt"], optional = true }
 
 [features]
 default = []

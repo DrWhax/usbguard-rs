@@ -11,6 +11,7 @@
 //! - Explicit `UEventWakeup::Overflow` on `ENOBUFS` so the reconciler self-heals via `reconcile_all()`.
 //! - Single-threaded `poll()` loop over `netlink_fd` + `signalfd` (`SIGHUP`/`SIGTERM`/`SIGINT`).
 
+use std::cell::Cell;
 use std::ffi::c_int;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -18,6 +19,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use usbguard_core::decision::DeviceDecision;
 use usbguard_core::device::{DeviceSnapshot, RawSysFsDeviceData};
@@ -45,6 +47,11 @@ const MSG_CTRUNC: c_int = 0x08;
 const MSG_TRUNC: c_int = 0x20;
 const MSG_DONTWAIT: c_int = 0x40;
 const MAX_DESCRIPTOR_BYTES: usize = 65_536;
+/// Maximum number of ignored/interrupted netlink datagrams drained per call before
+/// yielding back to the single-threaded event loop so timers, signals, and IPC cannot
+/// be starved by a uevent storm.
+const MAX_DRAIN_PER_CALL: usize = 64;
+const TICK_INTERVAL: Duration = Duration::from_secs(2);
 
 #[repr(C)]
 struct SockFilter {
@@ -425,6 +432,18 @@ impl SysFsBackend for LinuxSysFs {
     }
 }
 
+/// Internal result of a bounded non-blocking netlink drain attempt.
+#[derive(Debug, PartialEq, Eq)]
+enum RecvOutcome {
+    /// A verified kernel USB device event (or `Overflow`) was received.
+    Event(UEventWakeup),
+    /// The socket returned `EAGAIN` (queue drained; safe to `clear_ready()` on `EPOLLET`).
+    WouldBlock,
+    /// Reached the per-call drain budget without observing `EAGAIN`; callers using
+    /// edge-triggered `AsyncFd` MUST NOT call `clear_ready()`.
+    Yield,
+}
+
 /// Standalone hardened `NETLINK_KOBJECT_UEVENT` socket usable from both sync `poll()`
 /// and Tokio `AsyncFd` in desktop mode.
 pub struct LinuxUEventSocket {
@@ -438,9 +457,20 @@ impl LinuxUEventSocket {
         })
     }
 
-    /// Non-blocking receive of one verified kernel USB uevent (or `Overflow` on `ENOBUFS`).
+    /// Non-blocking receive of the next verified kernel USB device uevent (or `Overflow`).
+    ///
+    /// Drains up to `MAX_DRAIN_PER_CALL` ignored datagrams per call so a sustained burst
+    /// of non-USB events cannot starve single-threaded callers. For edge-triggered async
+    /// I/O, use [`AsyncLinuxUEventSocket`] which preserves readiness across bounded yields.
     pub fn try_recv(&self) -> Result<Option<UEventWakeup>, SysFsError> {
-        recv_verified_uevent(self.fd.as_raw_fd())
+        match self.try_recv_bounded()? {
+            RecvOutcome::Event(ev) => Ok(Some(ev)),
+            RecvOutcome::WouldBlock | RecvOutcome::Yield => Ok(None),
+        }
+    }
+
+    fn try_recv_bounded(&self) -> Result<RecvOutcome, SysFsError> {
+        recv_verified_uevent_bounded(self.fd.as_raw_fd(), MAX_DRAIN_PER_CALL)
     }
 }
 
@@ -480,6 +510,10 @@ impl AsyncLinuxUEventSocket {
     }
 
     /// Awaits the next verified kernel USB uevent (or `Overflow` on `ENOBUFS`).
+    ///
+    /// Clears edge-triggered (`EPOLLET`) readiness ONLY on `EAGAIN` (`RecvOutcome::WouldBlock`).
+    /// On bounded batch yields (`RecvOutcome::Yield`), readiness is preserved and the task
+    /// yields cooperatively so TTL override expiration, signals, and IPC cannot be starved.
     pub async fn next_wakeup(&self) -> Result<UEventWakeup, SysFsError> {
         loop {
             let mut guard = self
@@ -487,11 +521,16 @@ impl AsyncLinuxUEventSocket {
                 .readable()
                 .await
                 .map_err(|e| SysFsError::Io(e.to_string()))?;
-            match guard.get_inner().try_recv() {
-                Ok(Some(ev)) => return Ok(ev),
-                Ok(None) => guard.clear_ready(),
+            match guard.get_inner().try_recv_bounded() {
+                Ok(RecvOutcome::Event(ev)) => return Ok(ev),
+                Ok(RecvOutcome::WouldBlock) => guard.clear_ready(),
+                Ok(RecvOutcome::Yield) => {
+                    drop(guard);
+                    tokio::task::yield_now().await;
+                }
                 Err(e) => {
-                    guard.clear_ready();
+                    // Never clear EPOLLET readiness on error because EAGAIN was not observed.
+                    drop(guard);
                     return Err(e);
                 }
             }
@@ -504,6 +543,7 @@ pub struct LinuxEventLoop {
     uevent_sock: LinuxUEventSocket,
     signal_fd: OwnedFd,
     varlink_fd: Option<RawFd>,
+    next_tick: Cell<Instant>,
 }
 
 impl LinuxEventLoop {
@@ -512,17 +552,31 @@ impl LinuxEventLoop {
     pub fn new(varlink_fd: Option<RawFd>) -> Result<Self, SysFsError> {
         let uevent_sock = LinuxUEventSocket::open()?;
         let signal_fd = open_signalfd()?;
+        let now = Instant::now();
         Ok(Self {
             uevent_sock,
             signal_fd,
             varlink_fd,
+            next_tick: Cell::new(now.checked_add(TICK_INTERVAL).unwrap_or(now)),
         })
     }
 
-    /// Blocks in `poll()` (with 2s timeout for TTL override expiry) until a verified kernel
-    /// USB uevent, `ENOBUFS` overflow, Varlink connection, signal, or tick arrives.
+    /// Blocks in `poll()` (with a monotonic 2s deadline for TTL override expiry) until a verified
+    /// kernel USB uevent, `ENOBUFS` overflow, Varlink connection, signal, or tick arrives.
     pub fn next_wakeup(&self) -> Result<UEventWakeup, SysFsError> {
         loop {
+            let now = Instant::now();
+            let deadline = self.next_tick.get();
+            if now >= deadline {
+                self.next_tick
+                    .set(now.checked_add(TICK_INTERVAL).unwrap_or(now));
+                return Ok(UEventWakeup::Tick);
+            }
+            let remaining_ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, i32::MAX as u128) as c_int;
+
             let mut fds = [
                 PollFd {
                     fd: self.signal_fd.as_raw_fd(),
@@ -543,7 +597,7 @@ impl LinuxEventLoop {
             let nfds = if self.varlink_fd.is_some() { 3 } else { 2 };
 
             // SAFETY: `fds` has at least `nfds` valid `PollFd` entries.
-            let rc = unsafe { poll(fds.as_mut_ptr(), nfds, 2000) };
+            let rc = unsafe { poll(fds.as_mut_ptr(), nfds, remaining_ms) };
             if rc < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.raw_os_error() == Some(EINTR) {
@@ -552,6 +606,9 @@ impl LinuxEventLoop {
                 return Err(SysFsError::Io(format!("poll failed: {err}")));
             }
             if rc == 0 {
+                let tick_now = Instant::now();
+                self.next_tick
+                    .set(tick_now.checked_add(TICK_INTERVAL).unwrap_or(tick_now));
                 return Ok(UEventWakeup::Tick);
             }
 
@@ -562,7 +619,7 @@ impl LinuxEventLoop {
             }
 
             if (fds[1].revents & POLLIN) != 0
-                && let Some(ev) = self.uevent_sock.try_recv()?
+                && let RecvOutcome::Event(ev) = self.uevent_sock.try_recv_bounded()?
             {
                 return Ok(ev);
             }
@@ -769,105 +826,139 @@ fn read_signal(fd: RawFd) -> Result<Option<UEventWakeup>, SysFsError> {
     }
 }
 
-fn recv_verified_uevent(fd: RawFd) -> Result<Option<UEventWakeup>, SysFsError> {
+/// Drains up to `max_ignored` filtered/non-USB/interrupted datagrams until either a verified
+/// `SUBSYSTEM=usb` + `DEVTYPE=usb_device` event (or `Overflow`) is found, the kernel socket
+/// returns `EAGAIN` (`RecvOutcome::WouldBlock`), or the per-call budget is reached
+/// (`RecvOutcome::Yield`). Returning `WouldBlock` strictly on `EAGAIN` guarantees that
+/// edge-triggered `AsyncFd::clear_ready()` can never strand subsequent USB events queued behind
+/// `hid`/`input`/`usb_interface` uevents, while capping iterations prevents single-threaded
+/// event-loop starvation during a uevent storm.
+fn recv_verified_uevent_bounded(
+    fd: RawFd,
+    max_ignored: usize,
+) -> Result<RecvOutcome, SysFsError> {
     let mut payload = [0u8; 8192];
-    let mut peer = SockAddrNl {
-        nl_family: 0,
-        nl_pad: 0,
-        nl_pid: u32::MAX,
-        nl_groups: 0,
-    };
     // Aligned control buffer large enough for CMsgHdr + UCred.
     let mut cmsg_buf = [0usize; 16];
-    let mut iov = IoVec {
-        iov_base: payload.as_mut_ptr(),
-        iov_len: payload.len(),
-    };
-    let mut hdr = MsgHdr {
-        msg_name: (&raw mut peer).cast(),
-        msg_namelen: size_of::<SockAddrNl>() as u32,
-        msg_iov: &raw mut iov,
-        msg_iovlen: 1,
-        msg_control: cmsg_buf.as_mut_ptr().cast(),
-        msg_controllen: size_of_val(&cmsg_buf),
-        msg_flags: 0,
-    };
+    let mut ignored: usize = 0;
 
-    // SAFETY: All pointers in `hdr` reference valid stack buffers for the duration of `recvmsg`.
-    let rc = unsafe { recvmsg(fd, &raw mut hdr, MSG_DONTWAIT) };
-    if rc < 0 {
-        let err = std::io::Error::last_os_error();
-        return match err.raw_os_error() {
-            Some(EAGAIN) => Ok(None),
-            Some(ENOBUFS) => Ok(Some(UEventWakeup::Overflow)),
-            _ => Err(SysFsError::Io(format!("recvmsg failed: {err}"))),
+    while ignored < max_ignored {
+        let mut peer = SockAddrNl {
+            nl_family: 0,
+            nl_pad: 0,
+            nl_pid: u32::MAX,
+            nl_groups: 0,
         };
-    }
+        // Clear control buffer each iteration so stale credentials from a previous
+        // datagram cannot persist in stack memory.
+        cmsg_buf.fill(0);
+        let mut iov = IoVec {
+            iov_base: payload.as_mut_ptr(),
+            iov_len: payload.len(),
+        };
+        let mut hdr = MsgHdr {
+            msg_name: (&raw mut peer).cast(),
+            msg_namelen: size_of::<SockAddrNl>() as u32,
+            msg_iov: &raw mut iov,
+            msg_iovlen: 1,
+            msg_control: cmsg_buf.as_mut_ptr().cast(),
+            msg_controllen: size_of_val(&cmsg_buf),
+            msg_flags: 0,
+        };
 
-    // Defense-in-depth #1: require kernel multicast origin (`nl_pid == 0 && nl_groups == 1`).
-    if peer.nl_pid != 0 || peer.nl_groups != 1 {
-        return Ok(None);
-    }
-
-    // If payload or control metadata was truncated, trigger full sysfs reconciliation.
-    if (hdr.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0 {
-        return Ok(Some(UEventWakeup::Overflow));
-    }
-
-    // Defense-in-depth #2: walk CMSG headers and require `SCM_CREDENTIALS` with
-    // `pid == 0 && uid == 0 && gid == 0`.
-    let cmsg_hdr_size = size_of::<CMsgHdr>();
-    let ucred_size = size_of::<UCred>();
-    let align = size_of::<usize>();
-    let cmsg_total = hdr.msg_controllen.min(size_of_val(&cmsg_buf));
-    let mut offset = 0usize;
-    let mut kernel_cred_ok = false;
-    while offset.saturating_add(cmsg_hdr_size) <= cmsg_total {
-        // SAFETY: `cmsg_buf` is `usize`-aligned and `offset` is `align`-aligned and in bounds.
-        let ch = unsafe { core::ptr::read_unaligned(cmsg_buf.as_ptr().cast::<u8>().add(offset).cast::<CMsgHdr>()) };
-        if ch.cmsg_len < cmsg_hdr_size || offset.saturating_add(ch.cmsg_len) > cmsg_total {
-            break;
-        }
-        if ch.cmsg_level == SOL_SOCKET
-            && ch.cmsg_type == SCM_CREDENTIALS
-            && ch.cmsg_len >= cmsg_hdr_size.saturating_add(ucred_size)
-        {
-            // SAFETY: Bounds verified above (`offset + cmsg_hdr_size + ucred_size <= cmsg_total`).
-            let cred = unsafe {
-                let data_ptr = cmsg_buf
-                    .as_ptr()
-                    .cast::<u8>()
-                    .add(offset.saturating_add(cmsg_hdr_size));
-                core::ptr::read_unaligned(data_ptr.cast::<UCred>())
-            };
-            if cred.pid == 0 && cred.uid == 0 && cred.gid == 0 {
-                kernel_cred_ok = true;
-                break;
+        // SAFETY: All pointers in `hdr` reference valid stack buffers for the duration of `recvmsg`.
+        let rc = unsafe { recvmsg(fd, &raw mut hdr, MSG_DONTWAIT) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(EAGAIN) => return Ok(RecvOutcome::WouldBlock),
+                Some(ENOBUFS) => return Ok(RecvOutcome::Event(UEventWakeup::Overflow)),
+                Some(EINTR) => {
+                    ignored = ignored.saturating_add(1);
+                    continue;
+                }
+                _ => return Err(SysFsError::Io(format!("recvmsg failed: {err}"))),
             }
         }
-        let step = ch
-            .cmsg_len
-            .saturating_add(align.saturating_sub(1))
-            & !align.saturating_sub(1);
-        if step == 0 {
-            break;
+
+        // Defense-in-depth #1: require complete AF_NETLINK kernel multicast origin
+        // (`nl_pid == 0 && nl_groups == 1`).
+        if hdr.msg_namelen < size_of::<SockAddrNl>() as u32
+            || peer.nl_family != AF_NETLINK as u16
+            || peer.nl_pid != 0
+            || peer.nl_groups != 1
+        {
+            ignored = ignored.saturating_add(1);
+            continue;
         }
-        offset = offset.saturating_add(step);
-    }
-    if !kernel_cred_ok {
-        return Ok(None);
+
+        // If payload or control metadata was truncated, trigger full sysfs reconciliation.
+        if (hdr.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0 {
+            return Ok(RecvOutcome::Event(UEventWakeup::Overflow));
+        }
+
+        // Defense-in-depth #2: walk CMSG headers and require `SCM_CREDENTIALS` with
+        // `pid == 0 && uid == 0 && gid == 0`.
+        let cmsg_hdr_size = size_of::<CMsgHdr>();
+        let ucred_size = size_of::<UCred>();
+        let align = size_of::<usize>();
+        let cmsg_total = hdr.msg_controllen.min(size_of_val(&cmsg_buf));
+        let mut offset = 0usize;
+        let mut kernel_cred_ok = false;
+        while offset.saturating_add(cmsg_hdr_size) <= cmsg_total {
+            // SAFETY: `cmsg_buf` is `usize`-aligned and `offset` is `align`-aligned and in bounds.
+            let ch = unsafe {
+                core::ptr::read_unaligned(cmsg_buf.as_ptr().cast::<u8>().add(offset).cast::<CMsgHdr>())
+            };
+            if ch.cmsg_len < cmsg_hdr_size || offset.saturating_add(ch.cmsg_len) > cmsg_total {
+                break;
+            }
+            if ch.cmsg_level == SOL_SOCKET
+                && ch.cmsg_type == SCM_CREDENTIALS
+                && ch.cmsg_len >= cmsg_hdr_size.saturating_add(ucred_size)
+            {
+                // SAFETY: Bounds verified above (`offset + cmsg_hdr_size + ucred_size <= cmsg_total`).
+                let cred = unsafe {
+                    let data_ptr = cmsg_buf
+                        .as_ptr()
+                        .cast::<u8>()
+                        .add(offset.saturating_add(cmsg_hdr_size));
+                    core::ptr::read_unaligned(data_ptr.cast::<UCred>())
+                };
+                if cred.pid == 0 && cred.uid == 0 && cred.gid == 0 {
+                    kernel_cred_ok = true;
+                    break;
+                }
+            }
+            let step = ch
+                .cmsg_len
+                .saturating_add(align.saturating_sub(1))
+                & !align.saturating_sub(1);
+            if step == 0 {
+                break;
+            }
+            offset = offset.saturating_add(step);
+        }
+        if !kernel_cred_ok {
+            ignored = ignored.saturating_add(1);
+            continue;
+        }
+
+        let len = usize::try_from(rc).unwrap_or(0);
+        let Some(bytes) = payload.get(..len) else {
+            ignored = ignored.saturating_add(1);
+            continue;
+        };
+        if let Ok(ev) = parse_netlink_uevent(bytes)
+            && ev.subsystem == "usb"
+            && ev.devtype.as_deref() == Some("usb_device")
+        {
+            return Ok(RecvOutcome::Event(UEventWakeup::Device(ev)));
+        }
+        ignored = ignored.saturating_add(1);
     }
 
-    let len = usize::try_from(rc).unwrap_or(0);
-    let Some(bytes) = payload.get(..len) else {
-        return Ok(None);
-    };
-    match parse_netlink_uevent(bytes) {
-        Ok(ev) if ev.subsystem == "usb" && ev.devtype.as_deref() == Some("usb_device") => {
-            Ok(Some(UEventWakeup::Device(ev)))
-        }
-        _ => Ok(None),
-    }
+    Ok(RecvOutcome::Yield)
 }
 
 #[cfg(test)]
@@ -880,5 +971,32 @@ mod tests {
         let sock = LinuxUEventSocket::open().unwrap();
         // Non-blocking recv on a freshly bound socket should immediately return Ok(None) (EAGAIN).
         assert_eq!(sock.try_recv().unwrap(), None);
+        assert_eq!(sock.try_recv_bounded().unwrap(), RecvOutcome::WouldBlock);
+    }
+
+    #[test]
+    fn bounded_drain_yields_after_budget_and_only_wouldblock_on_eagain() {
+        let (rx, tx) = UnixDatagram::pair().unwrap();
+        rx.set_nonblocking(true).unwrap();
+        for _ in 0..5 {
+            tx.send(b"add@/devices/fake\0SUBSYSTEM=hid\0").unwrap();
+        }
+        // First bounded call drains 3 rejected datagrams and yields without claiming EAGAIN.
+        assert_eq!(
+            recv_verified_uevent_bounded(rx.as_raw_fd(), 3).unwrap(),
+            RecvOutcome::Yield
+        );
+        // Second call drains the remaining 2 datagrams and then observes true EAGAIN.
+        assert_eq!(
+            recv_verified_uevent_bounded(rx.as_raw_fd(), 3).unwrap(),
+            RecvOutcome::WouldBlock
+        );
+    }
+
+    #[test]
+    fn headless_event_loop_fires_tick_immediately_when_deadline_elapsed() {
+        let ev_loop = LinuxEventLoop::new(None).unwrap();
+        ev_loop.next_tick.set(Instant::now());
+        assert_eq!(ev_loop.next_wakeup().unwrap(), UEventWakeup::Tick);
     }
 }

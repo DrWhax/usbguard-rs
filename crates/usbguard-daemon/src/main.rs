@@ -188,6 +188,17 @@ fn run_desktop_linux(
 
     rt.block_on(async move {
         let audit_sink = AuditSink::new();
+        // Open and bind the netlink uevent socket BEFORE initial enumeration (matching
+        // headless mode) so devices plugged in during startup or D-Bus setup are queued
+        // rather than missed.
+        let uevent_async = match AsyncLinuxUEventSocket::open() {
+            Ok(fd) => fd,
+            Err(e) => {
+                eprintln!("error: failed to open async netlink uevent socket: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+
         let backend = LinuxSysFs::new(&cfg.sysfs_root);
         let mut rec = Reconciler::new(backend, policy, daemon_identity, cfg.hide_pii);
         if let Err(err) = initial_enumeration(&mut rec) {
@@ -243,14 +254,6 @@ fn run_desktop_linux(
                 }
             });
         }
-
-        let uevent_async = match AsyncLinuxUEventSocket::open() {
-            Ok(fd) => fd,
-            Err(e) => {
-                eprintln!("error: failed to open async netlink uevent socket: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
 
         let mut sighup = match signal(SignalKind::hangup()) {
             Ok(s) => s,
@@ -345,6 +348,9 @@ fn run_desktop_linux(
                         Ok(_) => {}
                         Err(e) => {
                             eprintln!("warning: netlink recv error: {e}");
+                            // Brief backoff prevents a tight log/CPU spin if an unrecoverable
+                            // socket error occurs while EPOLLET readiness remains asserted.
+                            tokio::time::sleep(Duration::from_millis(50)).await;
                         }
                     }
                 }
