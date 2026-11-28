@@ -1,0 +1,13 @@
+// Niri window rule for usbguard-tray (copy into ~/.config/niri/config.kdl)
+// Floats the egui USB approval popup instead of tiling it as a full column.
+window-rule {
+    match app-id=r#"^org\.usbguardrs\.tray$"#
+    open-floating true
+    default-column-width { fixed 520; }
+    default-window-height { fixed 580; }
+}
+
+// Optional keybind to open the popup directly from Niri:
+// binds {
+//     Mod+Shift+U { spawn "usbguard-tray" "--popup"; }
+// }

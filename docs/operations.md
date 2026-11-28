@@ -138,8 +138,11 @@ sudo usbguard-cli ctl --socket /run/usbguard-rs/control.sock \
 # Connect to the system D-Bus service (default)
 usbguard-tray
 
-# Start hidden in the menubar (for desktop autostart)
+# Start hidden in the menubar (zero-GPU tray host; spawns popup on click)
 usbguard-tray --start-hidden
+
+# Open only the egui popup window (no tray icon; press Esc to close)
+usbguard-tray --popup
 
 # Connect to a Varlink socket instead of D-Bus
 usbguard-tray --varlink /run/usbguard-rs/control.sock

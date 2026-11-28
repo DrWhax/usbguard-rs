@@ -9,6 +9,7 @@ use usbguard_core::policy::Action;
 use crate::client::{DaemonCommand, DaemonEvent, DaemonTransport, DeviceInfo, RuleInfo};
 use crate::icon::{describe_interface, has_keyboard_risk};
 use crate::tray::{TrayHandle, UiCommand};
+use crate::wm::WindowManager;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
@@ -24,10 +25,12 @@ enum DeviceFilter {
 
 pub struct UsbGuardApp {
     transport_label: String,
+    wm: WindowManager,
+    popup_only: bool,
     cmd_tx: Sender<DaemonCommand>,
     ev_rx: Receiver<DaemonEvent>,
     ui_rx: Receiver<UiCommand>,
-    tray: TrayHandle,
+    tray: Option<TrayHandle>,
 
     devices: Vec<DeviceInfo>,
     rules: Vec<RuleInfo>,
@@ -46,14 +49,17 @@ impl UsbGuardApp {
     #[must_use]
     pub fn new(
         transport: &DaemonTransport,
+        wm: WindowManager,
+        popup_only: bool,
         cmd_tx: Sender<DaemonCommand>,
         ev_rx: Receiver<DaemonEvent>,
         ui_rx: Receiver<UiCommand>,
-        tray: TrayHandle,
-        start_hidden: bool,
+        tray: Option<TrayHandle>,
     ) -> Self {
         Self {
             transport_label: transport.label(),
+            wm,
+            popup_only,
             cmd_tx,
             ev_rx,
             ui_rx,
@@ -66,16 +72,22 @@ impl UsbGuardApp {
             show_controllers: false,
             pin_permanent_to_port: false,
             status_banner: None,
-            window_visible: !start_hidden,
+            window_visible: true,
             quitting: false,
         }
+    }
+
+    fn tray_is_active(&self) -> bool {
+        self.tray.as_ref().is_some_and(TrayHandle::is_active)
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.ev_rx.try_recv() {
             match ev {
                 DaemonEvent::Snapshot { devices, rules } => {
-                    self.tray.update_devices(devices.clone());
+                    if let Some(ref tray) = self.tray {
+                        tray.update_devices(devices.clone());
+                    }
                     self.devices = devices;
                     if let Some(r) = rules {
                         self.rules = r;
@@ -423,8 +435,20 @@ impl eframe::App for UsbGuardApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
 
-        // If the tray is active, closing the popup hides it to the menubar instead of exiting.
-        if ctx.input(|i| i.viewport().close_requested()) && self.tray.is_active() && !self.quitting
+        // Press Escape to close a spawned `--popup` window cleanly (great on Niri/Wayland).
+        if self.popup_only && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.quitting = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+
+        // On non-tiling desktops with an embedded tray, closing hides to the tray.
+        // On tiling Wayland compositors (Niri/Hyprland/Sway) or `--popup` mode, close cleanly.
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.tray_is_active()
+            && !self.popup_only
+            && !self.wm.is_tiling_wayland()
+            && !self.quitting
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.window_visible = false;
@@ -452,7 +476,15 @@ impl eframe::App for UsbGuardApp {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.tray.is_active() && ui.button("Hide").clicked() {
+                    if self.popup_only {
+                        if ui.button("Close").clicked() {
+                            self.quitting = true;
+                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                        }
+                    } else if self.tray_is_active()
+                        && !self.wm.is_tiling_wayland()
+                        && ui.button("Hide").clicked()
+                    {
                         self.window_visible = false;
                         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                     }
@@ -473,7 +505,7 @@ impl eframe::App for UsbGuardApp {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        RichText::new(&self.transport_label)
+                        RichText::new(format!("{} · {}", self.wm.label(), self.transport_label))
                             .size(11.0)
                             .color(Color32::from_rgb(130, 140, 150)),
                     );

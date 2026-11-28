@@ -71,29 +71,66 @@ This build enables `--desktop` (D-Bus, asynchronous Polkit, asynchronous Varlink
    sudo usbguard-cli validate /etc/usbguard-rs/policy.toml --strict-perms
    ```
 
-5. Install the systemd service file.
+5. Install the systemd service files.
 
-   ```bash
-   sudo install -Dm644 packaging/usbguard-rs.service /usr/lib/systemd/system/usbguard-rs.service
-   ```
+   - For headless servers (read-only `/etc/usbguard-rs`):
 
-6. If you use desktop mode, install the tray application, D-Bus policy, and Polkit policy files.
+     ```bash
+     sudo install -Dm644 packaging/usbguard-rs.service /usr/lib/systemd/system/usbguard-rs.service
+     ```
+
+   - For desktop systems with D-Bus, Polkit, and permanent GUI allow (`/etc/usbguard-rs/policy.d`):
+
+     ```bash
+     sudo install -Dm644 packaging/usbguard-rs-desktop.service /usr/lib/systemd/system/usbguard-rs-desktop.service
+     ```
+
+6. If you use desktop mode, install the tray binary, user service, D-Bus policy, and Polkit policy files.
 
    ```bash
    sudo install -Dm755 target/release/usbguard-tray /usr/bin/usbguard-tray
+   sudo install -Dm644 packaging/usbguard-tray.service /usr/lib/systemd/user/usbguard-tray.service
    sudo install -Dm644 packaging/usbguard-tray.desktop /etc/xdg/autostart/usbguard-tray.desktop
    sudo install -Dm644 packaging/org.usbguardrs1.conf /usr/share/dbus-1/system.d/org.usbguardrs1.conf
    sudo install -Dm644 packaging/org.usbguardrs1.policy /usr/share/polkit-1/actions/org.usbguardrs1.policy
    ```
 
-   If you allow permanent device approvals from the menubar GUI, give the systemd service write access to `/etc/usbguard-rs` in `ReadWritePaths=`.
+7. Reload systemd and enable the service.
 
-7. Reload systemd and start the service.
+   - Headless:
 
-   ```bash
-   sudo systemctl daemon-reload
-   sudo systemctl enable --now usbguard-rs.service
-   ```
+     ```bash
+     sudo systemctl daemon-reload
+     sudo systemctl enable --now usbguard-rs.service
+     ```
+
+   - Desktop (Niri, Hyprland, Sway, KDE, GNOME):
+
+     ```bash
+     sudo install -dm700 /etc/usbguard-rs/policy.d
+     sudo usbguard-cli generate-policy --output /etc/usbguard-rs/policy.d/10-base.toml
+     sudo usbguard-cli validate /etc/usbguard-rs/policy.d --strict-perms
+     sudo systemctl daemon-reload
+     sudo systemctl enable --now usbguard-rs-desktop.service
+     systemctl --user daemon-reload
+     systemctl --user enable --now usbguard-tray.service
+     ```
+
+## Niri Compositor Setup
+
+`niri --session` binds to `graphical-session.target`, so `usbguard-tray.service` starts and stops with Niri automatically.
+`usbguard-tray` detects `NIRI_SOCKET` and sets Wayland `app_id` to `org.usbguardrs.tray`.
+
+Add the rule from `packaging/niri-usbguard-rs.kdl` to `~/.config/niri/config.kdl` so the popup floats instead of tiling:
+
+```kdl
+window-rule {
+    match app-id=r#"^org\.usbguardrs\.tray$"#
+    open-floating true
+    default-column-width { fixed 520; }
+    default-window-height { fixed 580; }
+}
+```
 
 ## Install on Arch Linux or CachyOS
 
@@ -115,7 +152,12 @@ The package installs:
 
 - `/usr/sbin/usbguard-daemon` (built with `--features desktop`)
 - `/usr/bin/usbguard-cli`
+- `/usr/bin/usbguard-tray`
 - `/usr/lib/systemd/system/usbguard-rs.service`
+- `/usr/lib/systemd/system/usbguard-rs-desktop.service`
+- `/usr/lib/systemd/user/usbguard-tray.service`
+- `/etc/xdg/autostart/usbguard-tray.desktop`
 - `/usr/share/dbus-1/system.d/org.usbguardrs1.conf`
 - `/usr/share/polkit-1/actions/org.usbguardrs1.policy`
-- `/etc/usbguard-rs/policy.toml.example`
+- `/usr/share/doc/usbguard-rs/niri-usbguard-rs.kdl`
+- `/etc/usbguard-rs/policy.toml`

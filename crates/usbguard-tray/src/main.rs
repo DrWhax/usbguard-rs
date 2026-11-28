@@ -2,11 +2,16 @@
 
 //! `usbguard-tray`: menubar tray icon (Linux StatusNotifierItem via `ksni`) and compact
 //! `egui` popup window for reviewing and approving USB devices.
+//!
+//! On Wayland compositors such as Niri, Hyprland, and Sway, `--start-hidden` runs a
+//! zero-GPU headless tray process and spawns `usbguard-tray --popup` on demand when the
+//! user clicks the menubar icon, avoiding Wayland `xdg_toplevel` hide limitations.
 
 mod app;
 mod client;
 mod icon;
 mod tray;
+mod wm;
 
 use std::env;
 use std::path::PathBuf;
@@ -19,10 +24,12 @@ use crate::app::UsbGuardApp;
 use crate::client::{DaemonTransport, spawn_daemon_worker};
 use crate::icon::{ICON_SIZE, shield_icon_rgba};
 use crate::tray::{TrayHandle, UiCommand};
+use crate::wm::{APP_ID, WindowManager, detect_window_manager};
 
 fn main() -> ExitCode {
     let mut transport = DaemonTransport::DbusSystem;
     let mut start_hidden = false;
+    let mut popup_only = false;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -36,12 +43,14 @@ fn main() -> ExitCode {
                 transport = DaemonTransport::Varlink(PathBuf::from(path));
             }
             "--start-hidden" => start_hidden = true,
+            "--popup" => popup_only = true,
             "--help" | "-h" => {
                 println!(
                     "usbguard-tray [OPTIONS]\n  \
 --session-bus        Connect to D-Bus session bus instead of system bus\n  \
 --varlink <PATH>     Connect to usbguard-daemon Varlink Unix socket\n  \
---start-hidden       Start minimized to the menubar tray icon"
+--start-hidden       Run menubar tray in background and spawn popup window on click\n  \
+--popup              Open only the egui popup window (no tray icon; Esc closes)"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -52,6 +61,21 @@ fn main() -> ExitCode {
         }
     }
 
+    let wm = detect_window_manager();
+
+    // On Linux `--start-hidden`, run a lightweight StatusNotifierItem tray host without
+    // creating a hidden Wayland/OpenGL window. Clicking the tray icon spawns `--popup`.
+    #[cfg(target_os = "linux")]
+    if start_hidden && !popup_only {
+        return run_tray_host_linux(&transport, wm);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = start_hidden;
+
+    run_egui_window(&transport, wm, popup_only)
+}
+
+fn run_egui_window(transport: &DaemonTransport, wm: WindowManager, popup_only: bool) -> ExitCode {
     let icon_data = egui::IconData {
         rgba: shield_icon_rgba(false),
         width: u32::try_from(ICON_SIZE).unwrap_or(32),
@@ -61,13 +85,14 @@ fn main() -> ExitCode {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("usbguard-rs")
-            .with_inner_size([500.0, 560.0])
+            .with_app_id(APP_ID)
+            .with_inner_size([520.0, 580.0])
             .with_min_inner_size([400.0, 380.0])
-            .with_visible(!start_hidden)
             .with_icon(icon_data),
         ..eframe::NativeOptions::default()
     };
 
+    let transport_owned = transport.clone();
     let res = eframe::run_native(
         "usbguard-rs",
         options,
@@ -77,23 +102,28 @@ fn main() -> ExitCode {
             let ctx_tray = cc.egui_ctx.clone();
 
             let (cmd_tx, ev_rx) = spawn_daemon_worker(
-                transport.clone(),
+                transport_owned.clone(),
                 Box::new(move || ctx_worker.request_repaint()),
             );
             let (ui_tx, ui_rx) = mpsc::channel::<UiCommand>();
-            let tray = TrayHandle::spawn(
-                cmd_tx.clone(),
-                ui_tx,
-                Box::new(move || ctx_tray.request_repaint()),
-            );
+            let tray = if popup_only {
+                None
+            } else {
+                Some(TrayHandle::spawn(
+                    cmd_tx.clone(),
+                    ui_tx,
+                    Box::new(move || ctx_tray.request_repaint()),
+                ))
+            };
 
             Ok(Box::new(UsbGuardApp::new(
-                &transport,
+                &transport_owned,
+                wm,
+                popup_only,
                 cmd_tx,
                 ev_rx,
                 ui_rx,
                 tray,
-                start_hidden,
             )))
         }),
     );
@@ -103,6 +133,97 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("error: failed to start usbguard-tray: {e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// Lightweight Linux menubar host (`--start-hidden`): keeps the StatusNotifierItem tray
+/// active with zero GPU/Wayland surface overhead, and spawns `usbguard-tray --popup`
+/// on demand when clicked (ideal for Niri, Hyprland, Sway, Waybar, and KDE).
+#[cfg(target_os = "linux")]
+fn run_tray_host_linux(transport: &DaemonTransport, wm: WindowManager) -> ExitCode {
+    use std::process::{Child, Command};
+    use std::time::Duration;
+
+    use crate::client::DaemonEvent;
+    use crate::wm::try_focus_existing_popup;
+
+    let (cmd_tx, ev_rx) = spawn_daemon_worker(transport.clone(), Box::new(|| {}));
+    let (ui_tx, ui_rx) = mpsc::channel::<UiCommand>();
+    let tray = TrayHandle::spawn(cmd_tx, ui_tx, Box::new(|| {}));
+
+    if !tray.is_active() {
+        eprintln!(
+            "warning: no StatusNotifierItem tray host found ({}); opening popup window directly",
+            wm.label()
+        );
+        return run_egui_window(transport, wm, false);
+    }
+
+    let mut popup_child: Option<Child> = None;
+
+    let spawn_popup = |transport: &DaemonTransport| -> Option<Child> {
+        let exe = env::current_exe().ok()?;
+        let mut cmd = Command::new(exe);
+        cmd.arg("--popup");
+        match transport {
+            DaemonTransport::DbusSystem => {}
+            DaemonTransport::DbusSession => {
+                cmd.arg("--session-bus");
+            }
+            DaemonTransport::Varlink(path) => {
+                cmd.arg("--varlink").arg(path);
+            }
+        }
+        match cmd.spawn() {
+            Ok(child) => Some(child),
+            Err(e) => {
+                eprintln!("warning: failed to launch usbguard-tray --popup: {e}");
+                None
+            }
+        }
+    };
+
+    loop {
+        // Reap finished popup process if closed by the user.
+        if let Some(ref mut child) = popup_child
+            && let Ok(Some(_)) = child.try_wait()
+        {
+            popup_child = None;
+        }
+
+        // Forward daemon snapshots to the StatusNotifierItem tray icon & menu.
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let DaemonEvent::Snapshot { devices, .. } = ev {
+                tray.update_devices(devices);
+            }
+        }
+
+        match ui_rx.recv_timeout(Duration::from_millis(150)) {
+            Ok(UiCommand::ShowWindow) => {
+                if popup_child.is_some() {
+                    let _ = try_focus_existing_popup(wm);
+                } else {
+                    popup_child = spawn_popup(transport);
+                }
+            }
+            Ok(UiCommand::ToggleWindow) => {
+                if let Some(mut child) = popup_child.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                } else {
+                    popup_child = spawn_popup(transport);
+                }
+            }
+            Ok(UiCommand::Quit) => {
+                if let Some(mut child) = popup_child.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return ExitCode::SUCCESS,
         }
     }
 }

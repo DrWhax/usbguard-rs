@@ -1,0 +1,38 @@
+[Unit]
+Description=usbguard-rs USB authorization daemon (Desktop D-Bus + Polkit mode)
+Wants=systemd-udevd.service local-fs.target dbus.service
+After=local-fs.target dbus.service polkit.service
+Conflicts=usbguard-rs.service
+
+[Service]
+Type=notify
+OOMScoreAdjust=-1000
+ExecStart=/usr/sbin/usbguard-daemon --desktop --policy /etc/usbguard-rs/policy.d
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+
+# Strict systemd hardening (allows atomic 0600 drop-in writes to /etc/usbguard-rs/policy.d)
+UMask=0077
+NoNewPrivileges=yes
+AmbientCapabilities=
+CapabilityBoundingSet=CAP_AUDIT_WRITE
+DevicePolicy=closed
+IPAddressDeny=any
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=no
+ProtectSystem=strict
+ReadWritePaths=/sys/bus/usb/devices /sys/devices /etc/usbguard-rs
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target
