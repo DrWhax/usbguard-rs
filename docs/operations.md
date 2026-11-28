@@ -124,7 +124,35 @@ sudo usbguard-cli ctl --socket /run/usbguard-rs/control.sock reload
 # Set a temporary override (TTL in seconds, 1 to 86400)
 sudo usbguard-cli ctl --socket /run/usbguard-rs/control.sock \
   override sha256:<64-hex> allow 300 "temporary keyboard test"
+
+# Permanently allow a connected device (writes strict 0600 rule and reloads)
+sudo usbguard-cli ctl --socket /run/usbguard-rs/control.sock \
+  allow-permanent sha256:<64-hex> [--with-port]
 ```
+
+## Using the Menubar GUI (`usbguard-tray`)
+
+`usbguard-tray` shows a shield icon in the Linux menubar (StatusNotifierItem) and opens a compact popup window for USB device management.
+
+```bash
+# Connect to the system D-Bus service (default)
+usbguard-tray
+
+# Start hidden in the menubar (for desktop autostart)
+usbguard-tray --start-hidden
+
+# Connect to a Varlink socket instead of D-Bus
+usbguard-tray --varlink /run/usbguard-rs/control.sock
+
+# Connect to the D-Bus session bus (for testing)
+usbguard-tray --session-bus
+```
+
+- A teal-green shield shows that no attached USB devices are blocked.
+- An amber shield with a red dot shows that one or more USB devices wait for approval.
+- Left-click the tray icon to show or hide the popup window.
+- Right-click the tray icon to approve blocked devices directly from the menubar (`Allow for 15 minutes`, `Allow for 1 hour`, `Allow permanently`, or `Reject device`).
+- When you click `Allow Permanently`, the daemon reads the live device from `/sys`, builds a strict hash-pinned and exact-interface rule, writes it atomically with mode `0600` (into `90-gui-allowed.toml` for a policy directory or into `policy.toml` for a single file), reloads policy, and authorizes the device.
 
 ## Control Planes
 
@@ -141,6 +169,7 @@ Methods:
 - `org.usbguardrs.Manager.GetAuditLog` (read access)
 - `org.usbguardrs.Manager.ReloadPolicy` (modify access)
 - `org.usbguardrs.Manager.SetTemporaryOverride` (modify access)
+- `org.usbguardrs.Manager.AllowDevicePermanently` (modify access)
 
 ### D-Bus Interface (`org.usbguardrs1`)
 
@@ -151,9 +180,15 @@ Methods and Polkit action IDs:
 | Method | Signature | Polkit Action ID | Default Active User Policy |
 | --- | --- | --- | --- |
 | `ListDevices` | `() -> as` | `org.usbguardrs1.Manager.ListDevices` | `yes` |
+| `ListDevicesJson` | `() -> s` | `org.usbguardrs1.Manager.ListDevices` | `yes` |
 | `ListRules` | `() -> as` | `org.usbguardrs1.Manager.ListRules` | `auth_admin` |
+| `ListRulesJson` | `() -> s` | `org.usbguardrs1.Manager.ListRules` | `auth_admin` |
 | `ReloadPolicy` | `() -> u` | `org.usbguardrs1.Manager.ReloadPolicy` | `auth_admin` |
 | `SetTemporaryOverride` | `(ssts) -> ()` | `org.usbguardrs1.Manager.SetTemporaryOverride` | `auth_admin` |
+| `AllowDevicePermanently` | `(sb) -> s` | `org.usbguardrs1.Manager.AllowDevicePermanently` | `auth_admin` |
+
+The daemon also emits signal `DeviceChanged(s)` on runtime USB events.
+`packaging/org.usbguardrs1.conf` limits signal reception to `root` and the `wheel` group.
 
 ## Audit Logs
 

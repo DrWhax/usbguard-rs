@@ -174,6 +174,59 @@ pub struct PolicyRule {
 }
 
 impl PolicyRule {
+    /// Constructs a strict `Action::Allow` rule from a live `DeviceSnapshot`
+    /// with exact 1-to-1 interface matching and optional hash/port pinning.
+    #[must_use]
+    pub fn from_device_allow(
+        device: &DeviceSnapshot,
+        id: String,
+        include_port: bool,
+        include_hash: bool,
+    ) -> Self {
+        let patterns: Vec<InterfacePattern> = device
+            .interface_classes()
+            .into_iter()
+            .map(|c| InterfacePattern {
+                class: c.class,
+                subclass: Some(c.subclass),
+                protocol: Some(c.protocol),
+            })
+            .collect();
+        Self {
+            id,
+            action: Action::Allow,
+            device_id: DeviceIdPattern::new(
+                Some(device.device_id.vendor),
+                Some(device.device_id.product),
+            )
+            .ok(),
+            name: if device.name.is_empty() {
+                None
+            } else {
+                Some(device.name.clone())
+            },
+            serial: if device.serial.is_empty() {
+                None
+            } else {
+                Some(device.serial.clone())
+            },
+            hash: if include_hash { Some(device.hash) } else { None },
+            parent_hash: Some(device.parent_hash),
+            via_port: if include_port {
+                Some(device.port.clone())
+            } else {
+                None
+            },
+            connect_type: None,
+            interfaces: if patterns.is_empty() {
+                None
+            } else {
+                Some(InterfaceMatcher::Exact(patterns))
+            },
+            allow_interfaces: None,
+        }
+    }
+
     #[must_use]
     pub fn matches(&self, device: &DeviceSnapshot) -> bool {
         if let Some(id_pat) = self.device_id

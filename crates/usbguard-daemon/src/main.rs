@@ -311,6 +311,17 @@ fn run_desktop_linux(
                             {
                                 eprintln!("error: overflow reconciliation failed: {e}");
                             }
+                            if let Ok(iface_ref) = conn
+                                .object_server()
+                                .interface::<_, DbusManager<LinuxSysFs>>("/org/usbguardrs1/Manager")
+                                .await
+                            {
+                                let _ = DbusManager::<LinuxSysFs>::device_changed(
+                                    iface_ref.signal_emitter(),
+                                    "*",
+                                )
+                                .await;
+                            }
                         }
                         Ok(UEventWakeup::Device(dev_ev)) => {
                             if matches!(dev_ev.action, UEventAction::Add | UEventAction::Change)
@@ -318,6 +329,17 @@ fn run_desktop_linux(
                                 && let Err(e) = rec_guard.reconcile_device(&dev_ev.devpath, ReconcileMode::Runtime, Instant::now())
                             {
                                 eprintln!("warning: failed to reconcile {}: {e}", dev_ev.devpath);
+                            }
+                            if let Ok(iface_ref) = conn
+                                .object_server()
+                                .interface::<_, DbusManager<LinuxSysFs>>("/org/usbguardrs1/Manager")
+                                .await
+                            {
+                                let _ = DbusManager::<LinuxSysFs>::device_changed(
+                                    iface_ref.signal_emitter(),
+                                    &dev_ev.devpath,
+                                )
+                                .await;
                             }
                         }
                         Ok(_) => {}

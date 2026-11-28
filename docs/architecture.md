@@ -5,14 +5,15 @@ This split keeps the decision code small, pure, and easy to audit.
 
 ## Crate Layout
 
-The workspace contains four crates:
+The workspace contains five crates:
 
 | Crate | Unsafe Code | External Crates | Role |
 | --- | --- | --- | --- |
 | `usbguard-core` | Forbidden | None | USB parser, SHA-256 hash, policy engine, TOML parser, Varlink codec, HID parser, JSON audit formatter. |
 | `usbguard-sysfs` | Isolated FFI only | Optional `tokio` (`async-uevent`) | Linux `/sys` reads and writes, netlink uevent socket, peer credentials, safe policy file I/O, journald client, mock backend. |
-| `usbguard-daemon` | Forbidden | Optional `tokio`, `zbus` (`desktop`) | Level-triggered reconciler, temporary overrides, Varlink server, D-Bus and Polkit service. |
+| `usbguard-daemon` | Forbidden | Optional `tokio`, `zbus` (`desktop`) | Level-triggered reconciler, temporary overrides, permanent rule writer, Varlink server, D-Bus and Polkit service. |
 | `usbguard-cli` | Forbidden | None | Policy checks, policy generation, decision tracing, sysfs and HID inspection, Varlink client. |
+| `usbguard-tray` | Forbidden | `eframe`, `zbus`, `tokio`, `ksni` (Linux) | Linux StatusNotifierItem menubar icon and compact `egui` popup window for device approval. |
 
 ## Level-Triggered Reconciliation
 

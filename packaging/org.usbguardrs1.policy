@@ -34,6 +34,16 @@
     </defaults>
   </action>
 
+  <action id="org.usbguardrs1.Manager.AllowDevicePermanently">
+    <description>Permanently allow a connected USB device in the policy</description>
+    <message>Authentication is required to add a permanent USB allow rule</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
   <action id="org.usbguardrs1.Manager.ReloadPolicy">
     <description>Reload the USBGuard policy from disk</description>
     <message>Authentication is required to reload the USBGuard policy</message>

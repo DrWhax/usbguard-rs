@@ -7,7 +7,7 @@ It also protects the host against local privilege escalation and denial of servi
 
 ### Memory Safety
 
-- `usbguard-core`, `usbguard-daemon`, and `usbguard-cli` set `#![forbid(unsafe_code)]`.
+- `usbguard-core`, `usbguard-daemon`, `usbguard-cli`, and `usbguard-tray` set `#![forbid(unsafe_code)]`.
 - Workspace clippy rules deny `unwrap()`, `expect()`, `panic!()`, and unchecked slice indexing.
 - All unsafe Linux FFI calls stay isolated inside `crates/usbguard-sysfs`.
 

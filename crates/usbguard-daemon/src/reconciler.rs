@@ -3,11 +3,15 @@
 //! `/sys/bus/usb/devices` is the single source of truth. UEvents act purely as
 //! wakeup hints, and `reconcile_all()` self-heals after startup or `ENOBUFS`.
 
+use std::path::Path;
 use std::time::Instant;
 
 use usbguard_core::audit::{AuditRecord, PeerIdentity};
 use usbguard_core::decision::{decide, decide_present};
-use usbguard_core::policy::Policy;
+use usbguard_core::device::DeviceSnapshot;
+use usbguard_core::hash::DeviceHash;
+use usbguard_core::policy::{Policy, PolicyRule};
+use usbguard_sysfs::policy_fs::{PolicyLoadOptions, append_permanent_rule};
 use usbguard_sysfs::{SysFsBackend, SysFsError};
 
 use crate::overrides::TempOverrides;
@@ -94,6 +98,62 @@ impl<B: SysFsBackend> Reconciler<B> {
             },
         });
         self.reconcile_all(ReconcileMode::Runtime, now)
+    }
+
+    /// Reads snapshots of all currently attached USB devices from sysfs.
+    pub fn snapshot_devices(&self) -> Result<Vec<DeviceSnapshot>, SysFsError> {
+        let paths = self.backend.list_device_paths()?;
+        let mut out = Vec::with_capacity(paths.len());
+        for p in paths {
+            if let Ok(d) = self.backend.read_device(&p) {
+                out.push(d);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Creates a strict hash- and exact-interface-pinned permanent `allow` rule directly
+    /// from the live sysfs snapshot matching `hash`, persists it atomically (mode `0600`)
+    /// into the policy file or drop-in directory (`90-gui-allowed.toml`), reloads policy,
+    /// and reconciles immediately.
+    pub fn allow_device_permanently(
+        &mut self,
+        actor: PeerIdentity,
+        hash: DeviceHash,
+        include_port: bool,
+        policy_path: &Path,
+        load_opts: PolicyLoadOptions,
+        now: Instant,
+    ) -> Result<String, String> {
+        let devices = self.snapshot_devices().map_err(|e| e.to_string())?;
+        let Some(dev) = devices.into_iter().find(|d| d.hash == hash) else {
+            return Err(format!("no attached USB device matches {hash}"));
+        };
+        if dev.is_controller {
+            return Err(String::from("cannot create permanent device rule for a USB host controller"));
+        }
+
+        let safe_port: String = dev
+            .port
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let base_id = format!(
+            "allow-gui-{}-{safe_port}",
+            dev.device_id.to_string().replace(':', "-")
+        );
+        let rule = PolicyRule::from_device_allow(&dev, base_id, include_port, true);
+        let (new_policy, assigned_id) =
+            append_permanent_rule(policy_path, load_opts, rule).map_err(|e| e.to_string())?;
+        self.reload_policy(new_policy, actor, now)
+            .map_err(|e| e.to_string())?;
+        Ok(assigned_id)
     }
 
     /// Scans all attached USB devices from sysfs and converges them to the policy.
@@ -345,5 +405,58 @@ mod tests {
 
         reconciler.reload_policy(Policy::default(), actor, now).unwrap();
         assert_eq!(reconciler.audit_log().len(), 3);
+    }
+
+    #[test]
+    fn allow_device_permanently_writes_dropin_and_authorizes_device() {
+        let mut sysfs = MockSysFs::new();
+        sysfs.insert_device(RawSysFsDeviceData {
+            sysfs_path: "/devices/pci0/usb1/1-4".into(),
+            port: "1-4".into(),
+            name: "YubiKey 5".into(),
+            serial: "998877".into(),
+            connect_type: "hotplug".into(),
+            parent_hash: compute_parent_path_hash("/devices/pci0"),
+            authorized: false,
+            raw_descriptors: composite_yubikey_descriptors(),
+        });
+        let snap = sysfs.read_device("/devices/pci0/usb1/1-4").unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "usbguard-rs-perm-reconciler-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        usbguard_sysfs::policy_fs::write_policy_atomic(
+            &dir.join("10-base.toml"),
+            "version = 1\n[defaults]\nimplicit_action = \"block\"\n",
+        )
+        .unwrap();
+
+        let opts = PolicyLoadOptions {
+            check_permissions: true,
+            require_root_owned: false,
+        };
+        let actor = PeerIdentity {
+            uid: 1000,
+            gid: 1000,
+            pid: 555,
+        };
+        let mut reconciler = Reconciler::new(sysfs, Policy::default(), actor, false);
+        let now = Instant::now();
+        reconciler
+            .reconcile_all(ReconcileMode::Runtime, now)
+            .unwrap();
+        assert!(!reconciler.backend().devices.get("/devices/pci0/usb1/1-4").unwrap().raw.authorized);
+
+        let rule_id = reconciler
+            .allow_device_permanently(actor, snap.hash, false, &dir, opts, now)
+            .unwrap();
+        assert!(rule_id.starts_with("allow-gui-1050-0407-1-4"));
+        assert!(reconciler.backend().devices.get("/devices/pci0/usb1/1-4").unwrap().raw.authorized);
+        assert!(dir.join(usbguard_sysfs::policy_fs::GUI_DROPIN_FILENAME).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

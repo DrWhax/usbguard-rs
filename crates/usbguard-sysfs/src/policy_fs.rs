@@ -16,8 +16,11 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use usbguard_core::config::{PolicyParseError, merge_policies, parse_policy_toml};
-use usbguard_core::policy::Policy;
+use usbguard_core::config::{
+    PolicyParseError, merge_policies, parse_policy_toml, render_policy_toml,
+    render_rules_fragment_toml,
+};
+use usbguard_core::policy::{Policy, PolicyRule};
 
 const MAX_POLICY_FILE_BYTES: u64 = 1024 * 1024; // 1 MiB
 
@@ -242,6 +245,59 @@ pub fn write_policy_atomic(dest: &Path, content: &str) -> Result<(), PolicyFsErr
     })
 }
 
+/// Filename used when appending permanent GUI-approved rules into a policy drop-in directory.
+pub const GUI_DROPIN_FILENAME: &str = "90-gui-allowed.toml";
+
+/// Atomically appends a permanent `PolicyRule` to either a drop-in directory
+/// (`<dir>/90-gui-allowed.toml`) or a single `policy.toml` file, preserving strict `0600`
+/// permissions and verifying the reloaded policy cleanly parses and merges.
+pub fn append_permanent_rule(
+    policy_path: &Path,
+    opts: PolicyLoadOptions,
+    mut rule: PolicyRule,
+) -> Result<(Policy, String), PolicyFsError> {
+    let meta = fs::symlink_metadata(policy_path).map_err(|source| PolicyFsError::Io {
+        path: policy_path.to_path_buf(),
+        source,
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(PolicyFsError::InsecurePermissions {
+            path: policy_path.to_path_buf(),
+            detail: String::from("policy path must not be a symlink"),
+        });
+    }
+
+    let existing_merged = load_policy_path(policy_path, opts)?;
+    let base_id = rule.id.clone();
+    let mut suffix = 1u32;
+    while existing_merged.rules.iter().any(|r| r.id == rule.id) {
+        rule.id = format!("{base_id}-{suffix}");
+        suffix = suffix.saturating_add(1);
+    }
+    let assigned_id = rule.id.clone();
+
+    if meta.is_dir() {
+        let dropin_path = policy_path.join(GUI_DROPIN_FILENAME);
+        let mut dropin_rules = if dropin_path.exists() {
+            load_policy_file(&dropin_path, opts)?.rules
+        } else {
+            Vec::new()
+        };
+        dropin_rules.push(rule);
+        let rendered = render_rules_fragment_toml(&dropin_rules);
+        write_policy_atomic(&dropin_path, &rendered)?;
+        let reloaded = load_policy_dir(policy_path, opts)?;
+        Ok((reloaded, assigned_id))
+    } else {
+        let mut updated = existing_merged;
+        updated.rules.push(rule);
+        let rendered = render_policy_toml(&updated);
+        write_policy_atomic(policy_path, &rendered)?;
+        let reloaded = load_policy_file(policy_path, opts)?;
+        Ok((reloaded, assigned_id))
+    }
+}
+
 fn validate_file_metadata(
     path: &Path,
     meta: &fs::Metadata,
@@ -363,5 +419,51 @@ mod tests {
         assert_eq!(policy.rules.get(1).unwrap().id, "r2");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn appends_permanent_rule_to_dropin_dir_and_single_file() {
+        use usbguard_core::policy::{Action, PolicyRule};
+
+        let opts = PolicyLoadOptions {
+            check_permissions: true,
+            require_root_owned: false,
+        };
+        let make_rule = |id: &str| PolicyRule {
+            id: id.to_owned(),
+            action: Action::Allow,
+            device_id: None,
+            name: Some(String::from("YubiKey")),
+            serial: None,
+            hash: None,
+            parent_hash: None,
+            via_port: None,
+            connect_type: None,
+            interfaces: None,
+            allow_interfaces: None,
+        };
+
+        // 1. Drop-in directory mode writes 90-gui-allowed.toml
+        let dir = temp_dir("perm_dir");
+        write_policy_atomic(&dir.join("10-base.toml"), "version = 1\n[defaults]\nimplicit_action = \"block\"\n").unwrap();
+        let (pol1, id1) = append_permanent_rule(&dir, opts, make_rule("allow-gui-test")).unwrap();
+        assert_eq!(id1, "allow-gui-test");
+        assert_eq!(pol1.rules.len(), 1);
+        assert!(dir.join(GUI_DROPIN_FILENAME).exists());
+
+        // Appending duplicate base id deduplicates cleanly
+        let (pol2, id2) = append_permanent_rule(&dir, opts, make_rule("allow-gui-test")).unwrap();
+        assert_eq!(id2, "allow-gui-test-1");
+        assert_eq!(pol2.rules.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+
+        // 2. Single file mode appends in-place atomically
+        let dir2 = temp_dir("perm_file");
+        let file = dir2.join("policy.toml");
+        write_policy_atomic(&file, "version = 1\n[defaults]\nimplicit_action = \"block\"\n").unwrap();
+        let (pol3, id3) = append_permanent_rule(&file, opts, make_rule("allow-gui-single")).unwrap();
+        assert_eq!(id3, "allow-gui-single");
+        assert_eq!(pol3.rules.len(), 1);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

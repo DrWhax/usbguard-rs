@@ -17,9 +17,11 @@ use std::time::{Duration, Instant};
 use usbguard_core::audit::PeerIdentity;
 use usbguard_core::hash::DeviceHash;
 use usbguard_core::policy::Action;
+use usbguard_core::varlink::{encode_devices_json, encode_rules_json};
 use usbguard_sysfs::SysFsBackend;
 use usbguard_sysfs::policy_fs::{PolicyLoadOptions, load_policy_path};
 use zbus::message::{Flags, Header};
+use zbus::object_server::SignalEmitter;
 use zbus::zvariant::Value;
 use zbus::{Connection, Proxy, interface};
 
@@ -188,6 +190,66 @@ impl<B: SysFsBackend + Send + 'static> DbusManager<B> {
             .map(|r| format!("{}: {:?}", r.id, r.action))
             .collect())
     }
+
+    async fn list_devices_json(&self, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<String> {
+        let _peer = self
+            .authorize_polkit(&header, "org.usbguardrs1.Manager.ListDevices")
+            .await?;
+        let guard = self
+            .reconciler
+            .lock()
+            .map_err(|_| zbus::fdo::Error::Failed(String::from("state lock poisoned")))?;
+        let devices = guard
+            .snapshot_devices()
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        Ok(encode_devices_json(&devices))
+    }
+
+    async fn list_rules_json(&self, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<String> {
+        let _peer = self
+            .authorize_polkit(&header, "org.usbguardrs1.Manager.ListRules")
+            .await?;
+        let guard = self
+            .reconciler
+            .lock()
+            .map_err(|_| zbus::fdo::Error::Failed(String::from("state lock poisoned")))?;
+        Ok(encode_rules_json(&guard.policy().rules))
+    }
+
+    async fn allow_device_permanently(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        hash: String,
+        include_port: bool,
+    ) -> zbus::fdo::Result<String> {
+        let peer = self
+            .authorize_polkit(&header, "org.usbguardrs1.Manager.AllowDevicePermanently")
+            .await?;
+        let parsed_hash = DeviceHash::parse(&hash)
+            .map_err(|e| zbus::fdo::Error::InvalidArgs(e.to_string()))?;
+        let mut guard = self
+            .reconciler
+            .lock()
+            .map_err(|_| zbus::fdo::Error::Failed(String::from("state lock poisoned")))?;
+        guard
+            .allow_device_permanently(
+                peer,
+                parsed_hash,
+                include_port,
+                &self.policy_path,
+                self.load_opts,
+                Instant::now(),
+            )
+            .map_err(zbus::fdo::Error::Failed)
+    }
+
+    /// Broadcast signal emitted on USB device state changes (restricted to `root` / `wheel`
+    /// by `packaging/org.usbguardrs1.conf`).
+    #[zbus(signal)]
+    pub async fn device_changed(
+        emitter: &SignalEmitter<'_>,
+        sysfs_path: &str,
+    ) -> zbus::Result<()>;
 
     async fn set_temporary_override(
         &self,

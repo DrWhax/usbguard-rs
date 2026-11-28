@@ -6,7 +6,8 @@
 
 use std::fmt;
 
-use crate::policy::Action;
+use crate::device::DeviceSnapshot;
+use crate::policy::{Action, InterfaceMatcher, PolicyRule};
 
 pub const MAX_VARLINK_MESSAGE_BYTES: usize = 64 * 1024;
 
@@ -21,6 +22,10 @@ pub enum VarlinkMethod {
         action: Action,
         ttl_secs: u64,
         reason: String,
+    },
+    AllowDevicePermanently {
+        hash: String,
+        include_port: bool,
     },
 }
 
@@ -95,6 +100,14 @@ pub fn parse_request(raw: &[u8]) -> Result<VarlinkMethod, VarlinkError> {
                 reason,
             })
         }
+        "org.usbguardrs.Manager.AllowDevicePermanently" => {
+            let params = extract_json_object(trimmed, "parameters")?
+                .ok_or_else(|| VarlinkError::InvalidParameter(String::from("missing 'parameters'")))?;
+            let hash = extract_json_string(&params, "hash")?
+                .ok_or_else(|| VarlinkError::InvalidParameter(String::from("missing 'hash'")))?;
+            let include_port = extract_json_bool(&params, "include_port")?.unwrap_or(false);
+            Ok(VarlinkMethod::AllowDevicePermanently { hash, include_port })
+        }
         other => Err(VarlinkError::UnknownMethod(other.to_owned())),
     }
 }
@@ -137,6 +150,15 @@ pub fn encode_request(method: &VarlinkMethod) -> Vec<u8> {
             out.push_str(&ttl_secs.to_string());
             out.push_str(r#","reason":"#);
             push_json_str(&mut out, reason);
+            out.push_str("}}");
+        }
+        VarlinkMethod::AllowDevicePermanently { hash, include_port } => {
+            out.push_str(
+                r#"{"method":"org.usbguardrs.Manager.AllowDevicePermanently","parameters":{"hash":"#,
+            );
+            push_json_str(&mut out, hash);
+            out.push_str(r#","include_port":"#);
+            out.push_str(if *include_port { "true" } else { "false" });
             out.push_str("}}");
         }
     }
@@ -242,6 +264,84 @@ fn extract_json_object(obj: &str, key: &str) -> Result<Option<String>, VarlinkEr
     Ok(Some(trimmed.to_owned()))
 }
 
+/// Encodes a slice of `DeviceSnapshot`s into a JSON object (`{"devices":[...]}`).
+#[must_use]
+pub fn encode_devices_json(devices: &[DeviceSnapshot]) -> String {
+    let mut out = String::from("{\"devices\":[");
+    for (idx, d) in devices.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"sysfs_path\":");
+        push_json_str(&mut out, &d.sysfs_path);
+        out.push_str(",\"port\":");
+        push_json_str(&mut out, &d.port);
+        out.push_str(",\"device_id\":");
+        push_json_str(&mut out, &d.device_id.to_string());
+        out.push_str(",\"name\":");
+        push_json_str(&mut out, &d.name);
+        out.push_str(",\"serial\":");
+        push_json_str(&mut out, &d.serial);
+        out.push_str(",\"hash\":");
+        push_json_str(&mut out, &d.hash.to_string());
+        out.push_str(",\"authorized\":");
+        out.push_str(if d.authorized { "true" } else { "false" });
+        out.push_str(",\"is_controller\":");
+        out.push_str(if d.is_controller { "true" } else { "false" });
+        out.push_str(",\"interfaces\":[");
+        for (i_idx, iface) in d.interfaces.iter().enumerate() {
+            if i_idx > 0 {
+                out.push(',');
+            }
+            push_json_str(&mut out, &iface.class.to_string());
+        }
+        out.push_str("]}");
+    }
+    out.push_str("]}");
+    out
+}
+
+/// Encodes a slice of `PolicyRule`s into a JSON object (`{"rules":[...]}`).
+#[must_use]
+pub fn encode_rules_json(rules: &[PolicyRule]) -> String {
+    let mut out = String::from("{\"rules\":[");
+    for (idx, rule) in rules.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"id\":");
+        push_json_str(&mut out, &rule.id);
+        out.push_str(",\"action\":");
+        push_json_str(&mut out, &format!("{:?}", rule.action));
+        out.push_str(",\"device_id\":");
+        match rule.device_id {
+            Some(pat) => {
+                let v = pat
+                    .vendor
+                    .map_or_else(|| String::from("*"), |x| format!("{x:04x}"));
+                let p = pat
+                    .product
+                    .map_or_else(|| String::from("*"), |x| format!("{x:04x}"));
+                push_json_str(&mut out, &format!("{v}:{p}"));
+            }
+            None => push_json_str(&mut out, "*:*"),
+        }
+        out.push_str(",\"name\":");
+        push_json_str(&mut out, rule.name.as_deref().unwrap_or(""));
+        out.push_str(",\"interfaces\":");
+        let iface_summary = match &rule.interfaces {
+            Some(InterfaceMatcher::Exact(ps)) => format!("exact({})", ps.len()),
+            Some(InterfaceMatcher::Subset(ps)) => format!("subset({})", ps.len()),
+            Some(InterfaceMatcher::ContainsAny(ps)) => format!("contains_any({})", ps.len()),
+            None => String::from("any"),
+        };
+        push_json_str(&mut out, &iface_summary);
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
+}
+
 fn extract_json_u64(obj: &str, key: &str) -> Result<Option<u64>, VarlinkError> {
     let Some(raw_val) = find_top_level_key(obj, key)? else {
         return Ok(None);
@@ -251,6 +351,19 @@ fn extract_json_u64(obj: &str, key: &str) -> Result<Option<u64>, VarlinkError> {
         .parse::<u64>()
         .map_err(|_| VarlinkError::InvalidParameter(format!("field '{key}' must be integer")))?;
     Ok(Some(n))
+}
+
+fn extract_json_bool(obj: &str, key: &str) -> Result<Option<bool>, VarlinkError> {
+    let Some(raw_val) = find_top_level_key(obj, key)? else {
+        return Ok(None);
+    };
+    match raw_val.trim() {
+        "true" => Ok(Some(true)),
+        "false" => Ok(Some(false)),
+        _ => Err(VarlinkError::InvalidParameter(format!(
+            "field '{key}' must be boolean"
+        ))),
+    }
 }
 
 fn skip_ws(bytes: &[u8], i: &mut usize) {

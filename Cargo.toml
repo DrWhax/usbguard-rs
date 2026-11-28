@@ -5,6 +5,13 @@ members = [
     "crates/usbguard-sysfs",
     "crates/usbguard-daemon",
     "crates/usbguard-cli",
+    "crates/usbguard-tray",
+]
+default-members = [
+    "crates/usbguard-core",
+    "crates/usbguard-sysfs",
+    "crates/usbguard-daemon",
+    "crates/usbguard-cli",
 ]
 
 [workspace.package]

@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use usbguard_core::hash::DeviceHash;
 use usbguard_core::varlink::{
-    MAX_VARLINK_MESSAGE_BYTES, VarlinkMethod, encode_error_response, encode_ok_response,
-    parse_request, push_json_str,
+    MAX_VARLINK_MESSAGE_BYTES, VarlinkMethod, encode_devices_json, encode_error_response,
+    encode_ok_response, encode_rules_json, parse_request, push_json_str,
 };
 use usbguard_sysfs::SysFsBackend;
 use usbguard_sysfs::peer_cred::{PeerCredentials, get_peer_credentials};
@@ -118,50 +118,16 @@ pub fn dispatch_varlink<B: SysFsBackend>(
             if !acl.can_read(creds) {
                 return encode_error_response("org.usbguardrs.PermissionDenied", "read access denied");
             }
-            let Ok(paths) = reconciler.backend().list_device_paths() else {
+            let Ok(devices) = reconciler.snapshot_devices() else {
                 return encode_error_response("org.usbguardrs.SysFsError", "failed to list devices");
             };
-            let mut arr = String::from("{\"devices\":[");
-            let mut first = true;
-            for p in paths {
-                if let Ok(d) = reconciler.backend().read_device(&p) {
-                    if !first {
-                        arr.push(',');
-                    }
-                    first = false;
-                    arr.push_str("{\"sysfs_path\":");
-                    push_json_str(&mut arr, &d.sysfs_path);
-                    arr.push_str(",\"device_id\":");
-                    push_json_str(&mut arr, &d.device_id.to_string());
-                    arr.push_str(",\"name\":");
-                    push_json_str(&mut arr, &d.name);
-                    arr.push_str(",\"hash\":");
-                    push_json_str(&mut arr, &d.hash.to_string());
-                    arr.push_str(",\"authorized\":");
-                    arr.push_str(if d.authorized { "true" } else { "false" });
-                    arr.push('}');
-                }
-            }
-            arr.push_str("]}");
-            encode_ok_response(&arr)
+            encode_ok_response(&encode_devices_json(&devices))
         }
         VarlinkMethod::ListRules => {
             if !acl.can_read(creds) {
                 return encode_error_response("org.usbguardrs.PermissionDenied", "read access denied");
             }
-            let mut arr = String::from("{\"rules\":[");
-            for (idx, rule) in reconciler.policy().rules.iter().enumerate() {
-                if idx > 0 {
-                    arr.push(',');
-                }
-                arr.push_str("{\"id\":");
-                push_json_str(&mut arr, &rule.id);
-                arr.push_str(",\"action\":");
-                push_json_str(&mut arr, &format!("{:?}", rule.action));
-                arr.push('}');
-            }
-            arr.push_str("]}");
-            encode_ok_response(&arr)
+            encode_ok_response(&encode_rules_json(&reconciler.policy().rules))
         }
         VarlinkMethod::GetAuditLog => {
             if !acl.can_read(creds) {
@@ -226,6 +192,39 @@ pub fn dispatch_varlink<B: SysFsBackend>(
             ) {
                 Ok(()) => encode_ok_response("{\"applied\":true}"),
                 Err(e) => encode_error_response("org.usbguardrs.SysFsError", &e.to_string()),
+            }
+        }
+        VarlinkMethod::AllowDevicePermanently { hash, include_port } => {
+            if !acl.can_modify(creds) {
+                return encode_error_response(
+                    "org.usbguardrs.PermissionDenied",
+                    "modify access denied",
+                );
+            }
+            let parsed_hash = match DeviceHash::parse(hash) {
+                Ok(h) => h,
+                Err(e) => {
+                    return encode_error_response(
+                        "org.varlink.service.InvalidParameter",
+                        &e.to_string(),
+                    );
+                }
+            };
+            match reconciler.allow_device_permanently(
+                creds.identity,
+                parsed_hash,
+                *include_port,
+                policy_path,
+                load_opts,
+                now,
+            ) {
+                Ok(rule_id) => {
+                    let mut out = String::from("{\"rule_id\":");
+                    push_json_str(&mut out, &rule_id);
+                    out.push('}');
+                    encode_ok_response(&out)
+                }
+                Err(e) => encode_error_response("org.usbguardrs.PolicyError", &e),
             }
         }
     }

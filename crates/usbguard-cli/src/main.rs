@@ -57,7 +57,7 @@ generate-policy [--sysfs-root P] [--with-port] [--no-hash] [--output <file>]\n  
 explain         <policy.toml|dir> --id VVVV:PPPP [--interfaces cc:ss:pp,...] [--name S] [--serial S] [--port P] [--hash sha256:...]\n                                                     Deterministically trace device & per-interface decision\n  \
 inspect         [--descriptor <file> --name S --serial S]\n                                                     Inspect Linux /sys USB devices or parse raw descriptor binary\n  \
 inspect-hid     <report_descriptor_file>             Parse HID 1.11 Report Descriptor for Keyboard/Mouse usages\n  \
-ctl             --socket <path> <list-devices|list-rules|audit-log|reload|override <hash> <allow|block|reject> <ttl> [reason]>\n                                                     Send a Varlink RPC request to usbguard-daemon\n  \
+ctl             --socket <path> <list-devices|list-rules|audit-log|reload|override <hash> <allow|block|reject> <ttl> [reason]|allow-permanent <hash> [--with-port]>\n                                                     Send a Varlink RPC request to usbguard-daemon\n  \
 version                                              Show version"
     );
 }
@@ -273,8 +273,23 @@ fn cmd_ctl(args: &[String]) -> ExitCode {
                 reason,
             }
         }
+        Some("allow-permanent") => {
+            let Some(&hash) = rest.get(1) else {
+                eprintln!(
+                    "usage: usbguard-cli ctl --socket <path> allow-permanent <hash> [--with-port]"
+                );
+                return ExitCode::FAILURE;
+            };
+            let include_port = rest.get(2).copied() == Some("--with-port");
+            VarlinkMethod::AllowDevicePermanently {
+                hash: hash.to_owned(),
+                include_port,
+            }
+        }
         _ => {
-            eprintln!("usage: usbguard-cli ctl --socket <path> <list-devices|list-rules|audit-log|reload|override ...>");
+            eprintln!(
+                "usage: usbguard-cli ctl --socket <path> <list-devices|list-rules|audit-log|reload|override ...|allow-permanent <hash> [--with-port]>"
+            );
             return ExitCode::FAILURE;
         }
     };

@@ -24,6 +24,8 @@ package() {
   cd "$startdir/.."
   install -Dm755 target/release/usbguard-daemon "$pkgdir/usr/sbin/usbguard-daemon"
   install -Dm755 target/release/usbguard-cli "$pkgdir/usr/bin/usbguard-cli"
+  install -Dm755 target/release/usbguard-tray "$pkgdir/usr/bin/usbguard-tray"
+  install -Dm644 packaging/usbguard-tray.desktop "$pkgdir/etc/xdg/autostart/usbguard-tray.desktop"
   install -Dm644 packaging/usbguard-rs.service "$pkgdir/usr/lib/systemd/system/usbguard-rs.service"
   install -Dm644 packaging/org.usbguardrs1.conf "$pkgdir/usr/share/dbus-1/system.d/org.usbguardrs1.conf"
   install -Dm644 packaging/org.usbguardrs1.policy "$pkgdir/usr/share/polkit-1/actions/org.usbguardrs1.policy"

@@ -431,72 +431,88 @@ pub fn render_policy_toml(policy: &Policy) -> String {
     out.push_str(&format!("present_controller_action = \"{present_ctrl}\"\n"));
 
     for rule in &policy.rules {
-        out.push_str("\n[[rules]]\n");
-        out.push_str("id = ");
-        push_toml_escaped(&mut out, &rule.id);
-        out.push('\n');
-        let act = match rule.action {
-            Action::Allow => "allow",
-            Action::Block => "block",
-            Action::Reject => "reject",
-        };
-        out.push_str(&format!("action = \"{act}\"\n"));
-        if let Some(id_pat) = rule.device_id {
-            if let Some(v) = id_pat.vendor {
-                out.push_str(&format!("vendor_id = \"{v:04x}\"\n"));
-            }
-            if let Some(p) = id_pat.product {
-                out.push_str(&format!("product_id = \"{p:04x}\"\n"));
-            }
-        }
-        if let Some(ref name) = rule.name {
-            out.push_str("name = ");
-            push_toml_escaped(&mut out, name);
-            out.push('\n');
-        }
-        if let Some(ref serial) = rule.serial {
-            out.push_str("serial = ");
-            push_toml_escaped(&mut out, serial);
-            out.push('\n');
-        }
-        if let Some(hash) = rule.hash {
-            out.push_str(&format!("hash = \"{hash}\"\n"));
-        }
-        if let Some(parent_hash) = rule.parent_hash {
-            out.push_str(&format!("parent_hash = \"{parent_hash}\"\n"));
-        }
-        if let Some(ref port) = rule.via_port {
-            out.push_str("via_port = ");
-            push_toml_escaped(&mut out, port);
-            out.push('\n');
-        }
-        if let Some(ref ct) = rule.connect_type {
-            let s = match ct {
-                ConnectType::Hotplug => "hotplug",
-                ConnectType::Hardwired => "hardwired",
-                ConnectType::NotUsed => "not used",
-                ConnectType::Unknown => "unknown",
-            };
-            out.push_str(&format!("connect_type = \"{s}\"\n"));
-        }
-        if let Some(ref matcher) = rule.interfaces {
-            let (mode, pats) = match matcher {
-                InterfaceMatcher::Exact(ps) => ("exact", ps),
-                InterfaceMatcher::Subset(ps) => ("subset", ps),
-                InterfaceMatcher::ContainsAny(ps) => ("contains_any", ps),
-            };
-            out.push_str(&format!("interfaces = {{ mode = \"{mode}\", patterns = ["));
-            render_patterns(&mut out, pats);
-            out.push_str("] }\n");
-        }
-        if let Some(ref allow_ifaces) = rule.allow_interfaces {
-            out.push_str("allow_interfaces = [");
-            render_patterns(&mut out, allow_ifaces);
-            out.push_str("]\n");
-        }
+        render_rule_toml(&mut out, rule);
     }
 
     out
+}
+
+/// Renders a rule-only strict v1 TOML drop-in fragment (no `[defaults]` section).
+#[must_use]
+pub fn render_rules_fragment_toml(rules: &[PolicyRule]) -> String {
+    let mut out = String::with_capacity(256);
+    out.push_str("# Managed drop-in rules by usbguard-rs (strict policy schema v1)\n");
+    out.push_str("version = 1\n");
+    for rule in rules {
+        render_rule_toml(&mut out, rule);
+    }
+    out
+}
+
+fn render_rule_toml(out: &mut String, rule: &PolicyRule) {
+    out.push_str("\n[[rules]]\n");
+    out.push_str("id = ");
+    push_toml_escaped(out, &rule.id);
+    out.push('\n');
+    let act = match rule.action {
+        Action::Allow => "allow",
+        Action::Block => "block",
+        Action::Reject => "reject",
+    };
+    out.push_str(&format!("action = \"{act}\"\n"));
+    if let Some(id_pat) = rule.device_id {
+        if let Some(v) = id_pat.vendor {
+            out.push_str(&format!("vendor_id = \"{v:04x}\"\n"));
+        }
+        if let Some(p) = id_pat.product {
+            out.push_str(&format!("product_id = \"{p:04x}\"\n"));
+        }
+    }
+    if let Some(ref name) = rule.name {
+        out.push_str("name = ");
+        push_toml_escaped(out, name);
+        out.push('\n');
+    }
+    if let Some(ref serial) = rule.serial {
+        out.push_str("serial = ");
+        push_toml_escaped(out, serial);
+        out.push('\n');
+    }
+    if let Some(hash) = rule.hash {
+        out.push_str(&format!("hash = \"{hash}\"\n"));
+    }
+    if let Some(parent_hash) = rule.parent_hash {
+        out.push_str(&format!("parent_hash = \"{parent_hash}\"\n"));
+    }
+    if let Some(ref port) = rule.via_port {
+        out.push_str("via_port = ");
+        push_toml_escaped(out, port);
+        out.push('\n');
+    }
+    if let Some(ref ct) = rule.connect_type {
+        let s = match ct {
+            ConnectType::Hotplug => "hotplug",
+            ConnectType::Hardwired => "hardwired",
+            ConnectType::NotUsed => "not used",
+            ConnectType::Unknown => "unknown",
+        };
+        out.push_str(&format!("connect_type = \"{s}\"\n"));
+    }
+    if let Some(ref matcher) = rule.interfaces {
+        let (mode, pats) = match matcher {
+            InterfaceMatcher::Exact(ps) => ("exact", ps),
+            InterfaceMatcher::Subset(ps) => ("subset", ps),
+            InterfaceMatcher::ContainsAny(ps) => ("contains_any", ps),
+        };
+        out.push_str(&format!("interfaces = {{ mode = \"{mode}\", patterns = ["));
+        render_patterns(out, pats);
+        out.push_str("] }\n");
+    }
+    if let Some(ref allow_ifaces) = rule.allow_interfaces {
+        out.push_str("allow_interfaces = [");
+        render_patterns(out, allow_ifaces);
+        out.push_str("]\n");
+    }
 }
 
 const fn present_action_str(a: PresentAction) -> &'static str {
