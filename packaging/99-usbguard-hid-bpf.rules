@@ -1,0 +1,16 @@
+# Optional udev rules for usbguard-rs HID-BPF keyboard guard (Linux 6.12+ with BTF).
+# Copy to /etc/udev/rules.d/99-usbguard-hid-bpf.rules and run `sudo udevadm control --reload`.
+#
+# Attaches the HID-BPF keyboard usage blocker to USB mice (03:01:02) and generic HID
+# interfaces (03:00:00) while NEVER touching explicit boot keyboards (03:01:01).
+
+ACTION=="add", SUBSYSTEM=="hid", SUBSYSTEMS=="usb", \
+  ATTRS{bInterfaceClass}=="03", ATTRS{bInterfaceSubClass}=="01", ATTRS{bInterfaceProtocol}=="02", \
+  RUN+="/usr/bin/usbguard-hid-bpf attach %k"
+
+ACTION=="add", SUBSYSTEM=="hid", SUBSYSTEMS=="usb", \
+  ATTRS{bInterfaceClass}=="03", ATTRS{bInterfaceSubClass}=="00", ATTRS{bInterfaceProtocol}=="00", \
+  RUN+="/usr/bin/usbguard-hid-bpf attach %k"
+
+ACTION=="remove", SUBSYSTEM=="hid", \
+  RUN+="/usr/bin/usbguard-hid-bpf detach %k"

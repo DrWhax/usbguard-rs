@@ -70,9 +70,24 @@ After USB authorization, the Linux `hid-input` driver can bind that device as a 
 
 1. **Offline and live HID inspection**: Run `usbguard-cli inspect-hid <report_descriptor_file>` to parse a HID 1.11 report descriptor.
    The command shows if the descriptor declares Keyboard, Mouse, Consumer Control, or Vendor usages.
-2. **Linux 6.3+ HID-BPF guard**: `bpf/hid_keyboard_guard.bpf.c` is an `fmod_ret/hid_bpf_rdesc_fixup` program.
-   Attach it to a non-keyboard HID device before `hid-input` binds.
-   It scans the report descriptor and rewrites Global Usage Page `0x05 0x07` (Keyboard/Keypad) to `0x05 0xFF` (Vendor-Defined).
+2. **Linux 6.12+ HID-BPF guard**: `bpf/hid_keyboard_guard.bpf.c` is a `struct_ops/hid_rdesc_fixup` BPF program.
+   It requires a Linux kernel built with `CONFIG_HID_BPF=y` and `CONFIG_DEBUG_INFO_BTF=y` (`/sys/kernel/btf/vmlinux`).
+   The standalone `usbguard-hid-bpf` loader attaches the program to a non-keyboard HID device and pins the link under `/sys/fs/bpf/usbguard-rs/`.
+   Before `hid-input` binds, the BPF program steps through each HID 1.11 item and rewrites Global Usage Page `0x0007` (Keyboard/Keypad) to `0x00FF` (Vendor-Defined).
+   Keeping `usbguard-hid-bpf` separate ensures `usbguard-daemon` never needs `CAP_BPF`.
+
+   ```bash
+   # Check kernel BTF readiness and active pinned guards
+   sudo usbguard-hid-bpf status
+
+   # Attach the guard to a non-keyboard HID device (refuses boot keyboards 03:01:01 by default)
+   sudo usbguard-hid-bpf attach 0003:0424:284C.0007
+
+   # Detach the guard
+   sudo usbguard-hid-bpf detach 0003:0424:284C.0007
+   ```
+
+   To attach automatically for USB mice (`03:01:02`) and generic HID interfaces (`03:00:00`), copy `/usr/share/doc/usbguard-rs/99-usbguard-hid-bpf.rules` to `/etc/udev/rules.d/` and reload udev.
 
 ## Property Tests and Fuzz Testing
 
