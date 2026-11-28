@@ -1,6 +1,7 @@
 /target
 **/*.rs.bk
-.DS_Store
+*.swp
+*.swo
 /bpf/hid_keyboard_guard.bpf.o
 /bpf/usbguard-hid-bpf
 /packaging/pkg

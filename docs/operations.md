@@ -89,7 +89,7 @@ Show currently connected Linux USB devices with their IDs, interfaces, ports, an
 usbguard-cli inspect
 ```
 
-You can also parse a raw binary USB descriptor file offline on any OS:
+You can also parse a raw binary USB descriptor file offline:
 
 ```bash
 usbguard-cli inspect --descriptor device.bin --name "Test Device" --serial "0001"

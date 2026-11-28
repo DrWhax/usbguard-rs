@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Thin Linux SysFS and NETLINK_KOBJECT_UEVENT boundary with cross-platform mock backend"
+description = "Thin Linux SysFS and NETLINK_KOBJECT_UEVENT boundary with in-memory mock backend"
 
 [dependencies]
 usbguard-core = { path = "../usbguard-core" }

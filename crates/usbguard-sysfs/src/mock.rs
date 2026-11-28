@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Deterministic in-memory `SysFsBackend` for cross-platform testing and replay.
+//! Deterministic in-memory `SysFsBackend` for unit testing and replay.
 
 use std::collections::BTreeMap;
 

@@ -1,7 +1,7 @@
 //! Varlink Unix domain socket control plane (`org.usbguardrs.Manager`).
 //!
 //! Security properties:
-//! - Authenticates every peer via kernel `SO_PEERCRED` + `SO_PEERGROUPS` (or macOS `LOCAL_PEERCRED`).
+//! - Authenticates every peer via kernel `SO_PEERCRED` + `SO_PEERGROUPS`.
 //! - Fail-closed ACL: only `uid == 0` is permitted unless explicit UIDs/GIDs are configured.
 //! - Enforces 64 KiB frame limit and 5-second read/write timeouts per connection.
 //! - Attributes every mutation (`SetTemporaryOverride`, `ReloadPolicy`) to the peer's real UID/GID/PID.
