@@ -10,6 +10,12 @@ use usbguard_core::decision::ActiveOverride;
 use usbguard_core::hash::DeviceHash;
 use usbguard_core::policy::Action;
 
+/// Maximum number of simultaneous active temporary overrides held in memory.
+pub const MAX_OVERRIDES: usize = 256;
+
+/// Maximum byte length accepted for a temporary override reason string.
+pub const MAX_OVERRIDE_REASON_BYTES: usize = 256;
+
 #[derive(Debug, Clone)]
 struct OverrideEntry {
     action: Action,
@@ -35,7 +41,14 @@ impl TempOverrides {
         reason: String,
         ttl: Duration,
         now: Instant,
-    ) {
+    ) -> Result<(), &'static str> {
+        if reason.len() > MAX_OVERRIDE_REASON_BYTES {
+            return Err("override reason exceeds 256 byte limit");
+        }
+        self.prune_expired(now);
+        if !self.entries.contains_key(&hash) && self.entries.len() >= MAX_OVERRIDES {
+            return Err("temporary override table is full");
+        }
         let expires_at = now.checked_add(ttl).unwrap_or(now);
         self.entries.insert(
             hash,
@@ -45,6 +58,7 @@ impl TempOverrides {
                 expires_at,
             },
         );
+        Ok(())
     }
 
     #[must_use]
@@ -69,5 +83,35 @@ impl TempOverrides {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforces_max_overrides_and_reason_length_cap() {
+        let mut ov = TempOverrides::new();
+        let now = Instant::now();
+        let ttl = Duration::from_secs(60);
+
+        // Oversized reason rejected
+        let h0 = DeviceHash::parse(&format!("sha256:{:064x}", 0u32)).unwrap();
+        assert!(ov.insert(h0, Action::Allow, "a".repeat(257), ttl, now).is_err());
+
+        // Fill up to MAX_OVERRIDES distinct hashes
+        for i in 0..MAX_OVERRIDES {
+            let h = DeviceHash::parse(&format!("sha256:{i:064x}")).unwrap();
+            ov.insert(h, Action::Allow, String::from("ok"), ttl, now)
+                .unwrap();
+        }
+        // Additional distinct hash rejected while table is full
+        let extra = DeviceHash::parse(&format!("sha256:{:064x}", MAX_OVERRIDES + 1)).unwrap();
+        assert!(ov.insert(extra, Action::Allow, String::from("ok"), ttl, now).is_err());
+
+        // Once expired, new hashes succeed again
+        assert!(ov.insert(extra, Action::Allow, String::from("ok"), ttl, now + Duration::from_secs(61)).is_ok());
     }
 }

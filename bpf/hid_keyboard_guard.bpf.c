@@ -141,15 +141,15 @@ static long scan_item(__u64 index, void *arg)
 
     if (tag_type == 0x04) {
         // Global Usage Page (tag 0, type Global).
+        // Note: Linux hid-core computes `(global.usage_page << 16) | usage` in 32-bit
+        // arithmetic, discarding the upper 16 bits of a 4-byte Usage Page. Therefore
+        // BOTH 2-byte (`0x0007`) and 4-byte (`0xXXXX0007`) payloads with low 16 bits
+        // equal to `0x0007` select Keyboard/Keypad and must be neutralized.
         if (payload_len == 1) {
             if (rd8(data, pos + 1) == 0x07)
                 wr8(data, pos + 1, 0xFF);
-        } else if (payload_len == 2) {
+        } else if (payload_len == 2 || payload_len == 4) {
             if (rd8(data, pos + 1) == 0x07 && rd8(data, pos + 2) == 0x00)
-                wr8(data, pos + 1, 0xFF);
-        } else if (payload_len == 4) {
-            if (rd8(data, pos + 1) == 0x07 && rd8(data, pos + 2) == 0x00 &&
-                rd8(data, pos + 3) == 0x00 && rd8(data, pos + 4) == 0x00)
                 wr8(data, pos + 1, 0xFF);
         }
     } else if ((tag_type == 0x08 || tag_type == 0x18 || tag_type == 0x28) && payload_len == 4) {
@@ -171,12 +171,21 @@ int BPF_PROG(usbguard_rdesc_fixup, struct hid_bpf_ctx *hctx)
         return 0;
 
     __u32 len = (__u32)raw_size;
-    if (len > HID_MAX_DESCRIPTOR_SIZE)
-        len = HID_MAX_DESCRIPTOR_SIZE;
-
     __u8 *data = hid_bpf_get_data(hctx, 0, HID_MAX_DESCRIPTOR_SIZE);
     if (!data)
         return 0;
+
+    if (len > HID_MAX_DESCRIPTOR_SIZE) {
+        wr8(data, 0, 0x06);
+        wr8(data, 1, 0x00);
+        wr8(data, 2, 0xFF);
+        wr8(data, 3, 0x09);
+        wr8(data, 4, 0x01);
+        wr8(data, 5, 0xA1);
+        wr8(data, 6, 0x01);
+        wr8(data, 7, 0xC0);
+        return 8;
+    }
 
     struct scan_ctx c = { .data = data, .len = len, .pos = 0 };
     long n = bpf_loop(HID_MAX_ITEMS, scan_item, &c, 0);

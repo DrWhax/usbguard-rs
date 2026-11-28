@@ -105,7 +105,9 @@ impl<B: SysFsBackend> Reconciler<B> {
         reason: String,
         now: Instant,
     ) -> Result<(), SysFsError> {
-        self.overrides.insert(hash, action, reason, ttl, now);
+        self.overrides
+            .insert(hash, action, reason, ttl, now)
+            .map_err(|e| SysFsError::InvalidDevice(e.to_owned()))?;
         self.push_audit(AuditRecord {
             actor,
             kind: usbguard_core::audit::AuditEventKind::TemporaryOverrideSet {
@@ -435,13 +437,16 @@ mod tests {
         let mut reconciler = Reconciler::new(sysfs, Policy::default(), actor, false);
         let t0 = Instant::now();
 
-        reconciler.overrides_mut().insert(
-            snap.hash,
-            Action::Allow,
-            "one-off admin approval".into(),
-            Duration::from_secs(60),
-            t0,
-        );
+        reconciler
+            .overrides_mut()
+            .insert(
+                snap.hash,
+                Action::Allow,
+                "one-off admin approval".into(),
+                Duration::from_secs(60),
+                t0,
+            )
+            .unwrap();
 
         // Active before expiry
         reconciler

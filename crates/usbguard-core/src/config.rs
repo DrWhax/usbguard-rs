@@ -117,6 +117,16 @@ impl RuleBuilder {
 
 /// Parses a single strict v1 TOML policy document.
 pub fn parse_policy_toml(input: &str) -> Result<Policy, PolicyParseError> {
+    parse_policy_toml_inner(input, true)
+}
+
+/// Parses a drop-in policy fragment (subsequent `policy.d/*.toml` files) and rejects
+/// any `[defaults]` section so drop-in defaults are never silently discarded on merge.
+pub fn parse_policy_toml_fragment(input: &str) -> Result<Policy, PolicyParseError> {
+    parse_policy_toml_inner(input, false)
+}
+
+fn parse_policy_toml_inner(input: &str, allow_defaults: bool) -> Result<Policy, PolicyParseError> {
     if input.len() > MAX_POLICY_BYTES {
         return Err(PolicyParseError::new(
             1,
@@ -146,6 +156,12 @@ pub fn parse_policy_toml(input: &str) -> Result<Policy, PolicyParseError> {
             }
             match stripped {
                 "[defaults]" => {
+                    if !allow_defaults {
+                        return Err(PolicyParseError::new(
+                            line_no,
+                            "[defaults] section is only allowed in the first policy file",
+                        ));
+                    }
                     if defaults_seen {
                         return Err(PolicyParseError::new(
                             line_no,
@@ -550,7 +566,10 @@ fn push_toml_escaped(out: &mut String, s: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push(' '),
+            c if (c as u32) < 0x20 || c as u32 == 0x7F => {
+                use fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
@@ -641,6 +660,22 @@ fn parse_toml_string(val: &str, line: usize) -> Result<String, PolicyParseError>
                 'n' => out.push('\n'),
                 'r' => out.push('\r'),
                 't' => out.push('\t'),
+                'u' => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        let d = chars.next().ok_or_else(|| {
+                            PolicyParseError::new(line, "truncated \\uXXXX escape")
+                        })?;
+                        hex.push(d);
+                    }
+                    let cp = u32::from_str_radix(&hex, 16).map_err(|_| {
+                        PolicyParseError::new(line, format!("invalid \\uXXXX escape '\\u{hex}'"))
+                    })?;
+                    let decoded = char::from_u32(cp).ok_or_else(|| {
+                        PolicyParseError::new(line, format!("invalid Unicode scalar '\\u{hex}'"))
+                    })?;
+                    out.push(decoded);
+                }
                 other => {
                     return Err(PolicyParseError::new(
                         line,
@@ -830,5 +865,32 @@ mod tests {
 
         let empty_pat = "version = 1\n[[rules]]\nid = \"r1\"\naction = \"allow\"\ninterfaces = { mode = \"subset\", patterns = [] }\n";
         assert!(parse_policy_toml(empty_pat).is_err());
+    }
+
+    #[test]
+    fn rejects_defaults_in_dropin_fragment_and_roundtrips_control_chars() {
+        let frag_with_defaults = "version = 1\n[defaults]\nimplicit_action = \"reject\"\n";
+        assert!(parse_policy_toml_fragment(frag_with_defaults).is_err());
+
+        let policy = Policy {
+            defaults: PolicyDefaults::default(),
+            rules: vec![PolicyRule {
+                id: String::from("ctrl-char-device"),
+                action: Action::Allow,
+                device_id: None,
+                name: Some(String::from("Dev\x01Name\x1fEnd")),
+                serial: Some(String::from("SN\x07")),
+                hash: None,
+                parent_hash: None,
+                via_port: None,
+                connect_type: None,
+                interfaces: None,
+                allow_interfaces: None,
+            }],
+        };
+        let rendered = render_policy_toml(&policy);
+        let reparsed = parse_policy_toml(&rendered).unwrap();
+        assert_eq!(reparsed.rules.first().unwrap().name.as_deref(), Some("Dev\x01Name\x1fEnd"));
+        assert_eq!(reparsed.rules.first().unwrap().serial.as_deref(), Some("SN\x07"));
     }
 }

@@ -25,11 +25,49 @@ use zbus::object_server::SignalEmitter;
 use zbus::zvariant::Value;
 use zbus::{Connection, Proxy, interface};
 
-use crate::control::AuthRateLimiter;
+use crate::control::{AuthRateLimiter, AuthTicket};
+use crate::overrides::MAX_OVERRIDE_REASON_BYTES;
 use crate::reconciler::Reconciler;
 
 const POLKIT_TIMEOUT: Duration = Duration::from_secs(30);
+const DBUS_CRED_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_IN_FLIGHT_PER_UID: usize = 2;
+
+/// RAII guard that releases an `AuthTicket` even if the enclosing D-Bus future is cancelled.
+struct TicketGuard {
+    limiter: Arc<Mutex<AuthRateLimiter>>,
+    ticket: AuthTicket,
+}
+
+impl Drop for TicketGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.limiter.lock() {
+            guard.release(self.ticket);
+        }
+    }
+}
+
+/// Reads the peer process's real primary GID from `/proc/<pid>/status` (`Gid:` line).
+/// Falls back to `u32::MAX` (never forging root `gid: 0`) if the process exited.
+fn read_proc_primary_gid(pid: u32) -> u32 {
+    if pid == 0 {
+        return u32::MAX;
+    }
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return u32::MAX;
+    };
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Gid:") {
+            if let Some(tok) = rest.split_whitespace().next()
+                && let Ok(gid) = tok.parse::<u32>()
+            {
+                return gid;
+            }
+            break;
+        }
+    }
+    u32::MAX
+}
 
 pub struct DbusManager<B: SysFsBackend + Send + 'static> {
     reconciler: Arc<Mutex<Reconciler<B>>>,
@@ -69,28 +107,33 @@ impl<B: SysFsBackend + Send + 'static> DbusManager<B> {
             .ok_or_else(|| zbus::fdo::Error::AuthFailed(String::from("missing D-Bus sender")))?
             .to_string();
 
-        // Resolve peer UID & PID asynchronously from the D-Bus daemon.
-        let dbus_proxy = Proxy::new(
-            &self.connection,
-            "org.freedesktop.DBus",
-            "/org/freedesktop/DBus",
-            "org.freedesktop.DBus",
-        )
+        // Resolve peer UID & PID asynchronously from the D-Bus daemon with a bounded timeout.
+        let (uid, pid) = tokio::time::timeout(DBUS_CRED_TIMEOUT, async {
+            let dbus_proxy = Proxy::new(
+                &self.connection,
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+            )
+            .await?;
+
+            let uid: u32 = dbus_proxy
+                .call("GetConnectionUnixUser", &(sender.as_str(),))
+                .await?;
+            let pid: u32 = dbus_proxy
+                .call("GetConnectionUnixProcessID", &(sender.as_str(),))
+                .await
+                .unwrap_or(0);
+            Ok::<(u32, u32), zbus::Error>((uid, pid))
+        })
         .await
+        .map_err(|_| zbus::fdo::Error::Timeout(String::from("D-Bus credential lookup timed out")))?
         .map_err(|e| zbus::fdo::Error::AuthFailed(e.to_string()))?;
 
-        let uid: u32 = dbus_proxy
-            .call("GetConnectionUnixUser", &(sender.as_str(),))
-            .await
-            .map_err(|e| zbus::fdo::Error::AuthFailed(e.to_string()))?;
-        let pid: u32 = dbus_proxy
-            .call("GetConnectionUnixProcessID", &(sender.as_str(),))
-            .await
-            .unwrap_or(0);
+        let gid = read_proc_primary_gid(pid);
+        let peer = PeerIdentity { uid, gid, pid };
 
-        let peer = PeerIdentity { uid, gid: 0, pid };
-
-        // Acquire per-UID concurrency ticket (never held across `.await`).
+        // Acquire per-UID concurrency ticket (never held across `.await`; RAII releases on cancel).
         let ticket = {
             let mut guard = self
                 .limiter
@@ -101,6 +144,10 @@ impl<B: SysFsBackend + Send + 'static> DbusManager<B> {
                     "too many concurrent Polkit authorization requests for this user",
                 ))
             })?
+        };
+        let _ticket_guard = TicketGuard {
+            limiter: Arc::clone(&self.limiter),
+            ticket,
         };
 
         let allow_interactive = header.primary().flags().contains(Flags::AllowInteractiveAuth);
@@ -131,10 +178,7 @@ impl<B: SysFsBackend + Send + 'static> DbusManager<B> {
         })
         .await;
 
-        // Always release the per-UID ticket.
-        if let Ok(mut guard) = self.limiter.lock() {
-            guard.release(ticket);
-        }
+        drop(_ticket_guard);
 
         match polkit_result {
             Ok(Ok(true)) => Ok(peer),
@@ -265,6 +309,11 @@ impl<B: SysFsBackend + Send + 'static> DbusManager<B> {
         if ttl_secs == 0 || ttl_secs > 86_400 {
             return Err(zbus::fdo::Error::InvalidArgs(String::from(
                 "ttl_secs must be between 1 and 86400",
+            )));
+        }
+        if reason.len() > MAX_OVERRIDE_REASON_BYTES {
+            return Err(zbus::fdo::Error::InvalidArgs(String::from(
+                "reason must be at most 256 bytes",
             )));
         }
         let parsed_hash = DeviceHash::parse(&hash)

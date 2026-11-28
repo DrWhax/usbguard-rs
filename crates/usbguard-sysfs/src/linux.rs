@@ -41,7 +41,10 @@ const SO_PASSCRED: c_int = 16;
 const SO_ATTACH_FILTER: c_int = 26;
 const SO_RCVBUFFORCE: c_int = 33;
 const SCM_CREDENTIALS: c_int = 2;
+const MSG_CTRUNC: c_int = 0x08;
+const MSG_TRUNC: c_int = 0x20;
 const MSG_DONTWAIT: c_int = 0x40;
+const MAX_DESCRIPTOR_BYTES: usize = 65_536;
 
 #[repr(C)]
 struct SockFilter {
@@ -192,13 +195,13 @@ impl LinuxSysFs {
             Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(String::new());
             }
-            Err(e) => return Err(SysFsError::Io(format!("{}: {e}", p.display()))),
+            Err(e) => return Err(Self::map_io_error(&p, &e)),
         };
         let mut buf = Vec::new();
         Read::by_ref(&mut f)
             .take(4096)
             .read_to_end(&mut buf)
-            .map_err(|e| SysFsError::Io(format!("{}: {e}", p.display())))?;
+            .map_err(|e| Self::map_io_error(&p, &e))?;
         // Lossy UTF-8 ensures invalid surrogates cannot panic downstream consumers.
         let s = String::from_utf8_lossy(&buf);
         // Strip ONLY the single sysfs trailing '\n' (preserves other control bytes in hash).
@@ -211,12 +214,21 @@ impl LinuxSysFs {
             .read(true)
             .custom_flags(O_NOFOLLOW | O_CLOEXEC)
             .open(&p)
-            .map_err(|e| SysFsError::Io(format!("{}: {e}", p.display())))?;
+            .map_err(|e| Self::map_io_error(&p, &e))?;
         let mut buf = Vec::new();
+        // Read up to MAX_DESCRIPTOR_BYTES + 1 so oversized descriptors fail closed
+        // instead of silently truncating interfaces past the 64 KiB boundary.
+        let limit = u64::try_from(MAX_DESCRIPTOR_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
         Read::by_ref(&mut f)
-            .take(65_536)
+            .take(limit)
             .read_to_end(&mut buf)
-            .map_err(|e| SysFsError::Io(format!("{}: {e}", p.display())))?;
+            .map_err(|e| Self::map_io_error(&p, &e))?;
+        if buf.len() > MAX_DESCRIPTOR_BYTES {
+            return Err(SysFsError::InvalidDevice(format!(
+                "{}: descriptor stream exceeds {MAX_DESCRIPTOR_BYTES} byte safety limit",
+                p.display()
+            )));
+        }
         Ok(buf)
     }
 
@@ -226,14 +238,14 @@ impl LinuxSysFs {
             .write(true)
             .custom_flags(O_NOFOLLOW | O_CLOEXEC)
             .open(&p)
-            .map_err(|e| Self::map_write_error(&p, &e))?;
+            .map_err(|e| Self::map_io_error(&p, &e))?;
         f.write_all(value.as_bytes())
-            .map_err(|e| Self::map_write_error(&p, &e))
+            .map_err(|e| Self::map_io_error(&p, &e))
     }
 
     /// Maps "device vanished" errors (`ENOENT`, `ENODEV`) to `NotFound` so a device
     /// unplugged mid-reconciliation is treated as gone rather than as a hard failure.
-    fn map_write_error(p: &Path, e: &std::io::Error) -> SysFsError {
+    fn map_io_error(p: &Path, e: &std::io::Error) -> SysFsError {
         const ENODEV: i32 = 19;
         if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(ENODEV) {
             SysFsError::NotFound(p.display().to_string())
@@ -797,21 +809,52 @@ fn recv_verified_uevent(fd: RawFd) -> Result<Option<UEventWakeup>, SysFsError> {
         return Ok(None);
     }
 
-    // Defense-in-depth #2: require `SCM_CREDENTIALS` with `pid == 0 && uid == 0 && gid == 0`.
+    // If payload or control metadata was truncated, trigger full sysfs reconciliation.
+    if (hdr.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0 {
+        return Ok(Some(UEventWakeup::Overflow));
+    }
+
+    // Defense-in-depth #2: walk CMSG headers and require `SCM_CREDENTIALS` with
+    // `pid == 0 && uid == 0 && gid == 0`.
     let cmsg_hdr_size = size_of::<CMsgHdr>();
     let ucred_size = size_of::<UCred>();
-    if hdr.msg_controllen < cmsg_hdr_size.saturating_add(ucred_size) {
-        return Ok(None);
+    let align = size_of::<usize>();
+    let cmsg_total = hdr.msg_controllen.min(size_of_val(&cmsg_buf));
+    let mut offset = 0usize;
+    let mut kernel_cred_ok = false;
+    while offset.saturating_add(cmsg_hdr_size) <= cmsg_total {
+        // SAFETY: `cmsg_buf` is `usize`-aligned and `offset` is `align`-aligned and in bounds.
+        let ch = unsafe { core::ptr::read_unaligned(cmsg_buf.as_ptr().cast::<u8>().add(offset).cast::<CMsgHdr>()) };
+        if ch.cmsg_len < cmsg_hdr_size || offset.saturating_add(ch.cmsg_len) > cmsg_total {
+            break;
+        }
+        if ch.cmsg_level == SOL_SOCKET
+            && ch.cmsg_type == SCM_CREDENTIALS
+            && ch.cmsg_len >= cmsg_hdr_size.saturating_add(ucred_size)
+        {
+            // SAFETY: Bounds verified above (`offset + cmsg_hdr_size + ucred_size <= cmsg_total`).
+            let cred = unsafe {
+                let data_ptr = cmsg_buf
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(offset.saturating_add(cmsg_hdr_size));
+                core::ptr::read_unaligned(data_ptr.cast::<UCred>())
+            };
+            if cred.pid == 0 && cred.uid == 0 && cred.gid == 0 {
+                kernel_cred_ok = true;
+                break;
+            }
+        }
+        let step = ch
+            .cmsg_len
+            .saturating_add(align.saturating_sub(1))
+            & !align.saturating_sub(1);
+        if step == 0 {
+            break;
+        }
+        offset = offset.saturating_add(step);
     }
-    // SAFETY: `cmsg_buf` is `usize`-aligned and `msg_controllen >= sizeof(CMsgHdr) + sizeof(UCred)`.
-    let (level, ty, cred) = unsafe {
-        let ch = &*(cmsg_buf.as_ptr().cast::<CMsgHdr>());
-        let data_ptr = cmsg_buf.as_ptr().cast::<u8>().add(cmsg_hdr_size);
-        let uc = core::ptr::read_unaligned(data_ptr.cast::<UCred>());
-        (ch.cmsg_level, ch.cmsg_type, uc)
-    };
-    if level != SOL_SOCKET || ty != SCM_CREDENTIALS || cred.pid != 0 || cred.uid != 0 || cred.gid != 0
-    {
+    if !kernel_cred_ok {
         return Ok(None);
     }
 
@@ -820,7 +863,9 @@ fn recv_verified_uevent(fd: RawFd) -> Result<Option<UEventWakeup>, SysFsError> {
         return Ok(None);
     };
     match parse_netlink_uevent(bytes) {
-        Ok(ev) if ev.subsystem == "usb" => Ok(Some(UEventWakeup::Device(ev))),
+        Ok(ev) if ev.subsystem == "usb" && ev.devtype.as_deref() == Some("usb_device") => {
+            Ok(Some(UEventWakeup::Device(ev)))
+        }
         _ => Ok(None),
     }
 }

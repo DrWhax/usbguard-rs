@@ -6,6 +6,7 @@
 #define _DEFAULT_SOURCE /* flock(), usleep() */
 #define _POSIX_C_SOURCE 200809L
 
+#include <bpf/bpf.h>
 #include <bpf/btf.h>
 #include <bpf/libbpf.h>
 #include <ctype.h>
@@ -89,11 +90,36 @@ static int read_small_file(const char *path, char *buf, size_t cap)
     return 0;
 }
 
+/* Strictly validates a sysfs HID device name "BBBB:VVVV:PPPP.IIII" (uppercase hex,
+ * instance id 4-8 digits). Rejects anything else so the name can be used safely in
+ * sysfs paths and written to drivers_probe. */
+static bool valid_hid_dev_name(const char *name)
+{
+    if (!name)
+        return false;
+    size_t n = strlen(name);
+    if (n < 19 || n > 23)
+        return false;
+    for (size_t i = 0; i < n; i++) {
+        char c = name[i];
+        if (i == 4 || i == 9) {
+            if (c != ':')
+                return false;
+        } else if (i == 14) {
+            if (c != '.')
+                return false;
+        } else if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Safety check: returns true if the HID device's parent USB interface is an explicit
  * boot keyboard (03:01:01) so automatic udev rules never block a real keyboard. */
 static bool is_usb_boot_keyboard(const char *hid_dev_name)
 {
-    if (!hid_dev_name || !strchr(hid_dev_name, ':'))
+    if (!valid_hid_dev_name(hid_dev_name))
         return false;
 
     char p_cls[PATH_MAX], p_sub[PATH_MAX], p_pro[PATH_MAX];
@@ -238,31 +264,6 @@ static int cmd_attach(int argc, char **argv)
     return attach_guard(hid_id, bpf_path) == 0 ? 0 : 1;
 }
 
-/* Strictly validates a sysfs HID device name "BBBB:VVVV:PPPP.IIII" (uppercase hex,
- * instance id 4-8 digits). Rejects anything else so the name can be used safely in
- * sysfs paths and written to drivers_probe. */
-static bool valid_hid_dev_name(const char *name)
-{
-    if (!name)
-        return false;
-    size_t n = strlen(name);
-    if (n < 19 || n > 23)
-        return false;
-    for (size_t i = 0; i < n; i++) {
-        char c = name[i];
-        if (i == 4 || i == 9) {
-            if (c != ':')
-                return false;
-        } else if (i == 14) {
-            if (c != '.')
-                return false;
-        } else if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) {
-            return false;
-        }
-    }
-    return true;
-}
-
 static int write_sysfs(const char *path, const char *value)
 {
     int fd = open(path, O_WRONLY | O_CLOEXEC);
@@ -297,16 +298,35 @@ static int hid_bind(const char *name)
     return 0;
 }
 
-/* A HID device needs the guard if it sits on a USB interface (has bInterfaceClass)
- * that is not an explicit boot keyboard (03:01:01). Non-USB HID (Bluetooth, I2C,
- * uhid) is out of scope for usbguard-rs and is bound unguarded. */
+/* A HID device needs the guard if it is on BUS_USB (prefix "0003:") or sits on a USB
+ * interface (has bInterfaceClass), and is not an explicit boot keyboard (03:01:01).
+ * Fails closed on USB HID devices if sysfs interface attributes cannot be read. */
 static bool hid_needs_guard(const char *name)
 {
+    bool is_usb_bus = (strncmp(name, "0003:", 5) == 0);
     char p_cls[PATH_MAX], cls[16];
     snprintf(p_cls, sizeof(p_cls), HID_BUS_DIR "/devices/%s/../bInterfaceClass", name);
-    if (read_small_file(p_cls, cls, sizeof(cls)) != 0)
+    bool has_usb_iface = (read_small_file(p_cls, cls, sizeof(cls)) == 0);
+    if (!is_usb_bus && !has_usb_iface)
         return false;
     return !is_usb_boot_keyboard(name);
+}
+
+/* Verifies that `pin_path` references an active, live BPF struct_ops link rather than
+ * a stale/dead pin file left behind after an earlier detach or HID ID reuse. */
+static bool pin_is_live_struct_ops(const char *pin_path)
+{
+    int fd = bpf_obj_get(pin_path);
+    if (fd < 0)
+        return false;
+    struct bpf_link_info info;
+    memset(&info, 0, sizeof(info));
+    __u32 info_len = sizeof(info);
+    bool live = (bpf_obj_get_info_by_fd(fd, &info, &info_len) == 0 &&
+                 info.type == BPF_LINK_TYPE_STRUCT_OPS &&
+                 info.struct_ops.map_id != 0);
+    close(fd);
+    return live;
 }
 
 static int lock_run_dir(void)
@@ -324,8 +344,11 @@ static int lock_run_dir(void)
 }
 
 /* Guard (if needed) and then bind one HID device. Fails closed: a device that needs
- * the guard but could not get it is left WITHOUT a driver (no input, no hidraw). */
-static int probe_one(const char *name, const char *bpf_path)
+ * the guard but could not get it is left WITHOUT a driver (no input, no hidraw).
+ *
+ * When `fresh_device` is true (called from udev `probe` on a newly added device),
+ * always replaces any stale pin at `hid_<id>` so HID ID reuse can never skip attach. */
+static int probe_one(const char *name, const char *bpf_path, bool fresh_device)
 {
     if (hid_needs_guard(name)) {
         int hid_id = 0;
@@ -333,9 +356,8 @@ static int probe_one(const char *name, const char *bpf_path)
             return -1;
         char pin_path[PATH_MAX];
         snprintf(pin_path, sizeof(pin_path), "%s/hid_%d", PIN_DIR, hid_id);
-        struct stat st;
-        bool pinned = (lstat(pin_path, &st) == 0);
-        if (!pinned && attach_guard(hid_id, bpf_path) != 0) {
+        bool already_live = (!fresh_device && hid_is_bound(name) && pin_is_live_struct_ops(pin_path));
+        if (!already_live && attach_guard(hid_id, bpf_path) != 0) {
             fprintf(stderr,
                     "usbguard-hid-bpf: guard attach failed for %s; leaving it unbound (fail closed)\n",
                     name);
@@ -370,7 +392,7 @@ static int cmd_probe(int argc, char **argv)
         fprintf(stderr, "error: cannot lock %s: %s\n", LOCK_FILE, strerror(errno));
         return 1;
     }
-    int rc = probe_one(name, bpf_path);
+    int rc = probe_one(name, bpf_path, true);
     close(lock_fd);
     return rc == 0 ? 0 : 1;
 }
@@ -411,7 +433,7 @@ static int for_each_hid_device(bool guard)
     while ((de = readdir(dir)) != NULL) {
         if (!valid_hid_dev_name(de->d_name))
             continue;
-        int rc = guard ? probe_one(de->d_name, DEFAULT_BPF_OBJ) : hid_bind(de->d_name);
+        int rc = guard ? probe_one(de->d_name, DEFAULT_BPF_OBJ, false) : hid_bind(de->d_name);
         if (rc != 0)
             failures++;
     }

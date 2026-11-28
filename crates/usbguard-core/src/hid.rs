@@ -86,28 +86,33 @@ pub fn inspect_report_descriptor(raw: &[u8]) -> Result<HidCapabilities, HidRepor
 
         match (item_type, item_tag) {
             // Global Item: Usage Page (type=1, tag=0)
+            // Mask to lower 16 bits to match Linux `hid-core` `(usage_page << 16) | usage`.
             (1, 0) => {
-                current_usage_page = value;
-                if !caps.usage_pages.contains(&value) {
-                    caps.usage_pages.push(value);
+                let page = value & 0xFFFF;
+                current_usage_page = page;
+                if !caps.usage_pages.contains(&page) {
+                    caps.usage_pages.push(page);
                 }
-                if value == 0x07 {
+                if page == 0x07 {
                     // Keyboard/Keypad Page directly referenced
                     caps.has_keyboard = true;
-                } else if value == 0x0C {
+                } else if page == 0x0C {
                     caps.has_consumer_control = true;
-                } else if value >= 0xFF00 {
+                } else if page >= 0xFF00 {
                     caps.has_vendor_defined = true;
                 }
             }
-            // Local Item: Usage (type=2, tag=0)
-            (2, 0) => {
+            // Local Item: Usage (tag=0), Usage Minimum (tag=1), Usage Maximum (tag=2)
+            (2, 0..=2) => {
                 // Extended 32-bit usage encodes UsagePage in upper 16 bits.
                 let (page, usage) = if data_len == 4 {
-                    (value >> 16, value & 0xFFFF)
+                    ((value >> 16) & 0xFFFF, value & 0xFFFF)
                 } else {
-                    (current_usage_page, value)
+                    (current_usage_page, value & 0xFFFF)
                 };
+                if data_len == 4 && !caps.usage_pages.contains(&page) {
+                    caps.usage_pages.push(page);
+                }
                 if page == 0x01 && (usage == 0x06 || usage == 0x07) {
                     // Generic Desktop: Keyboard (0x06) or Keypad (0x07)
                     caps.has_keyboard = true;
@@ -163,5 +168,18 @@ mod tests {
     fn rejects_truncated_hid_report_item() {
         assert_eq!(inspect_report_descriptor(&[0x05]), Err(HidReportError::TruncatedItem));
         assert_eq!(inspect_report_descriptor(&[0xFE, 0x04]), Err(HidReportError::TruncatedItem));
+    }
+
+    #[test]
+    fn detects_4byte_upper_bits_and_extended_usage_min_keyboard_bypass() {
+        // 4-byte Global Usage Page 0x00010007 (upper 16 bits discarded by Linux hid-core!)
+        let upper_bits_rdesc: &[u8] = &[0x07, 0x07, 0x00, 0x01, 0x00];
+        let caps1 = inspect_report_descriptor(upper_bits_rdesc).unwrap();
+        assert!(caps1.has_keyboard);
+
+        // 4-byte extended Usage Minimum (0x1B) with embedded Keyboard Usage Page 0x0007
+        let ext_min_rdesc: &[u8] = &[0x1B, 0x04, 0x00, 0x07, 0x00];
+        let caps2 = inspect_report_descriptor(ext_min_rdesc).unwrap();
+        assert!(caps2.has_keyboard);
     }
 }

@@ -358,6 +358,13 @@ fn run_desktop_linux(
             }
         }
 
+        // Flush any remaining audit records emitted by D-Bus/Varlink right before shutdown.
+        if let Ok(rec_guard) = shared.lock() {
+            for r in rec_guard.audit_since(emitted) {
+                audit_sink.emit(r);
+            }
+        }
+
         ExitCode::SUCCESS
     })
 }

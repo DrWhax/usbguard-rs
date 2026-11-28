@@ -16,11 +16,15 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use usbguard_core::config::{
-    PolicyParseError, merge_policies, parse_policy_toml, render_policy_toml,
-    render_rules_fragment_toml,
+    PolicyParseError, merge_policies, parse_policy_toml, parse_policy_toml_fragment,
+    render_policy_toml, render_rules_fragment_toml,
 };
 use usbguard_core::policy::{Policy, PolicyRule};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const MAX_POLICY_FILE_BYTES: u64 = 1024 * 1024; // 1 MiB
 use crate::oflags::{O_CLOEXEC, O_NOFOLLOW};
@@ -86,18 +90,48 @@ pub fn load_policy_path(path: &Path, opts: PolicyLoadOptions) -> Result<Policy, 
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            let parent_meta = fs::metadata(parent).map_err(|source| PolicyFsError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-            validate_dir_metadata(parent, &parent_meta, opts.require_root_owned)?;
+            validate_parent_dir(parent, opts.require_root_owned)?;
         }
         load_policy_file(path, opts)
     }
 }
 
+fn validate_parent_dir(parent: &Path, require_root_owned: bool) -> Result<(), PolicyFsError> {
+    let parent_meta = fs::symlink_metadata(parent).map_err(|source| PolicyFsError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    if parent_meta.file_type().is_symlink() {
+        return Err(PolicyFsError::InsecurePermissions {
+            path: parent.to_path_buf(),
+            detail: String::from("policy parent directory must not be a symlink"),
+        });
+    }
+    if !parent_meta.is_dir() {
+        return Err(PolicyFsError::InsecurePermissions {
+            path: parent.to_path_buf(),
+            detail: String::from("policy parent is not a directory"),
+        });
+    }
+    // In non-root test runs (e.g. temp dirs inside sticky root-owned /tmp), allow sticky /tmp
+    // as parent while still rejecting non-sticky writable directories. In production
+    // (`require_root_owned == true`), reject even sticky world-writable parents.
+    if !require_root_owned && parent_meta.uid() == 0 && (parent_meta.mode() & 0o1000) != 0 {
+        return Ok(());
+    }
+    validate_dir_metadata(parent, &parent_meta, require_root_owned)
+}
+
 /// Loads a single policy file using `O_NOFOLLOW | O_CLOEXEC` and checks `fstat` on the open FD.
 pub fn load_policy_file(path: &Path, opts: PolicyLoadOptions) -> Result<Policy, PolicyFsError> {
+    load_policy_file_inner(path, opts, true)
+}
+
+fn load_policy_file_inner(
+    path: &Path,
+    opts: PolicyLoadOptions,
+    allow_defaults: bool,
+) -> Result<Policy, PolicyFsError> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW | O_CLOEXEC)
@@ -139,7 +173,12 @@ pub fn load_policy_file(path: &Path, opts: PolicyLoadOptions) -> Result<Policy, 
             source,
         })?;
 
-    parse_policy_toml(&content).map_err(|source| PolicyFsError::Parse {
+    let parsed = if allow_defaults {
+        parse_policy_toml(&content)
+    } else {
+        parse_policy_toml_fragment(&content)
+    };
+    parsed.map_err(|source| PolicyFsError::Parse {
         path: path.to_path_buf(),
         source,
     })
@@ -158,6 +197,9 @@ pub fn load_policy_dir(dir: &Path, opts: PolicyLoadOptions) -> Result<Policy, Po
         });
     }
     if opts.check_permissions {
+        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            validate_parent_dir(parent, opts.require_root_owned)?;
+        }
         validate_dir_metadata(dir, &dir_meta, opts.require_root_owned)?;
     }
 
@@ -182,10 +224,10 @@ pub fn load_policy_dir(dir: &Path, opts: PolicyLoadOptions) -> Result<Policy, Po
     let Some(first) = iter.next() else {
         return Ok(Policy::default());
     };
-    let base = load_policy_file(&first, opts)?;
+    let base = load_policy_file_inner(&first, opts, true)?;
     let mut fragments = Vec::new();
     for p in iter {
-        fragments.push(load_policy_file(&p, opts)?);
+        fragments.push(load_policy_file_inner(&p, opts, false)?);
     }
     merge_policies(base, fragments).map_err(|source| PolicyFsError::Parse {
         path: dir.to_path_buf(),
@@ -207,7 +249,8 @@ pub fn write_policy_atomic(dest: &Path, content: &str) -> Result<(), PolicyFsErr
             detail: String::from("invalid destination filename"),
         })?;
 
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
     let mut tmp: File = OpenOptions::new()
         .write(true)
         .create_new(true)

@@ -69,7 +69,13 @@ pub fn bind_varlink_socket(path: &Path) -> Result<UnixListener, std::io::Error> 
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let parent_meta = fs::metadata(parent)?;
+    let parent_meta = fs::symlink_metadata(parent)?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            format!("varlink socket directory {} must be a real directory", parent.display()),
+        ));
+    }
     let self_uid = fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0);
     if parent_meta.uid() != 0 && parent_meta.uid() != self_uid {
         return Err(Error::new(
@@ -94,7 +100,17 @@ pub fn bind_varlink_socket(path: &Path) -> Result<UnixListener, std::io::Error> 
     }
 
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() => fs::remove_file(path)?,
+        Ok(meta) if meta.file_type().is_socket() && meta.uid() == self_uid => fs::remove_file(path)?,
+        Ok(meta) if meta.file_type().is_socket() => {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "{} is a socket owned by uid {}; refusing to remove it",
+                    path.display(),
+                    meta.uid()
+                ),
+            ));
+        }
         Ok(_) => {
             return Err(Error::new(
                 ErrorKind::AlreadyExists,
@@ -108,7 +124,7 @@ pub fn bind_varlink_socket(path: &Path) -> Result<UnixListener, std::io::Error> 
     let listener = UnixListener::bind(path)?;
     // Re-verify the path is still our socket before chmod (chmod follows symlinks).
     let meta = fs::symlink_metadata(path)?;
-    if !meta.file_type().is_socket() {
+    if !meta.file_type().is_socket() || meta.uid() != self_uid {
         return Err(Error::other(format!(
             "{} was replaced after bind",
             path.display()
@@ -210,16 +226,29 @@ pub fn dispatch_varlink<B: SysFsBackend>(
             if !acl.can_read(creds) {
                 return encode_error_response("org.usbguardrs.PermissionDenied", "read access denied");
             }
-            let mut arr = String::from("{\"records\":[");
+            // Enforce both a record count cap AND a byte cap strictly below
+            // MAX_VARLINK_MESSAGE_BYTES (64 KiB) so clients never fail with oversized frames.
+            const MAX_AUDIT_PAYLOAD_BYTES: usize = MAX_VARLINK_MESSAGE_BYTES - 1024;
             let all = reconciler.audit_log();
-            let recent = all
-                .get(all.len().saturating_sub(MAX_AUDIT_RECORDS_PER_RESPONSE)..)
-                .unwrap_or(&[]);
-            for (idx, rec) in recent.iter().enumerate() {
+            let mut selected: Vec<String> = Vec::new();
+            let mut total_bytes: usize = 16; // {"records":[]}
+            for rec in all.iter().rev().take(MAX_AUDIT_RECORDS_PER_RESPONSE) {
+                let line = rec.to_json_line();
+                let added = line.len().saturating_add(1);
+                if total_bytes.saturating_add(added) > MAX_AUDIT_PAYLOAD_BYTES {
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(added);
+                selected.push(line);
+            }
+            selected.reverse();
+            let mut arr = String::with_capacity(total_bytes);
+            arr.push_str("{\"records\":[");
+            for (idx, line) in selected.iter().enumerate() {
                 if idx > 0 {
                     arr.push(',');
                 }
-                arr.push_str(&rec.to_json_line());
+                arr.push_str(line);
             }
             arr.push_str("]}");
             encode_ok_response(&arr)
@@ -317,12 +346,12 @@ fn read_nul_framed(stream: &mut UnixStream) -> Result<Vec<u8>, String> {
     read_nul_framed_until(stream, now.checked_add(CLIENT_DEADLINE).unwrap_or(now))
 }
 
-/// Reads one NUL-terminated frame, enforcing a TOTAL deadline across all reads
-/// (a per-`read()` timeout alone lets a client trickle one byte every few seconds
-/// and hold the connection for days).
+/// Reads one NUL-terminated frame in buffered chunks, enforcing a TOTAL deadline
+/// across all reads (a per-`read()` timeout alone lets a client trickle one byte
+/// every few seconds and hold the connection for days).
 fn read_nul_framed_until(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>, String> {
     let mut buf = Vec::with_capacity(256);
-    let mut byte = [0u8; 1];
+    let mut chunk = [0u8; 1024];
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -332,18 +361,24 @@ fn read_nul_framed_until(stream: &mut UnixStream, deadline: Instant) -> Result<V
             .set_read_timeout(Some(remaining))
             .map_err(|e| format!("set_read_timeout failed: {e}"))?;
         let n = stream
-            .read(&mut byte)
+            .read(&mut chunk)
             .map_err(|e| format!("read failed: {e}"))?;
         if n == 0 {
             return Err(String::from("unexpected EOF before NUL terminator"));
         }
-        if byte[0] == 0 {
+        let slice = chunk.get(..n).unwrap_or(&[]);
+        if let Some(nul_pos) = slice.iter().position(|&b| b == 0) {
+            let tail = slice.get(..nul_pos).unwrap_or(&[]);
+            if buf.len().saturating_add(tail.len()) > MAX_VARLINK_MESSAGE_BYTES {
+                return Err(String::from("Varlink message exceeded 64 KiB limit"));
+            }
+            buf.extend_from_slice(tail);
             return Ok(buf);
         }
-        if buf.len() >= MAX_VARLINK_MESSAGE_BYTES {
+        if buf.len().saturating_add(slice.len()) > MAX_VARLINK_MESSAGE_BYTES {
             return Err(String::from("Varlink message exceeded 64 KiB limit"));
         }
-        buf.push(byte[0]);
+        buf.extend_from_slice(slice);
     }
 }
 
@@ -351,8 +386,8 @@ fn read_nul_framed_until(stream: &mut UnixStream, deadline: Instant) -> Result<V
 /// single-threaded Tokio runtime, sharing `reconciler` cleanly with the D-Bus service.
 ///
 /// Each accepted client gets an independent async task with a 5-second I/O timeout,
-/// 64 KiB frame cap, and global cap of 64 concurrent connections so slow clients can
-/// never stall USB reconciliation or exhaust FDs.
+/// 64 KiB frame cap, global cap of 64 concurrent connections, and per-UID cap of 8
+/// connections (root exempt) so no user can stall USB reconciliation or starve root.
 #[cfg(feature = "desktop")]
 pub async fn run_async_varlink<B: SysFsBackend + Send + 'static>(
     socket_path: &Path,
@@ -361,14 +396,41 @@ pub async fn run_async_varlink<B: SysFsBackend + Send + 'static>(
     policy_path: std::path::PathBuf,
     load_opts: PolicyLoadOptions,
 ) -> Result<(), std::io::Error> {
+    use std::collections::HashMap;
     use std::os::fd::AsRawFd;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use usbguard_sysfs::peer_cred::get_peer_credentials_fd;
 
     const MAX_CONCURRENT_CLIENTS: usize = 64;
-    let active = Arc::new(AtomicUsize::new(0));
+    const MAX_CONCURRENT_PER_UID: usize = 8;
+
+    #[derive(Default)]
+    struct ConnTracker {
+        total: usize,
+        per_uid: HashMap<u32, usize>,
+    }
+
+    struct ConnSlotGuard {
+        tracker: Arc<Mutex<ConnTracker>>,
+        uid: u32,
+    }
+
+    impl Drop for ConnSlotGuard {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = self.tracker.lock() {
+                guard.total = guard.total.saturating_sub(1);
+                if let Some(count) = guard.per_uid.get_mut(&self.uid) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        guard.per_uid.remove(&self.uid);
+                    }
+                }
+            }
+        }
+    }
+
+    let tracker = Arc::new(Mutex::new(ConnTracker::default()));
 
     let std_listener = bind_varlink_socket(socket_path)?;
     std_listener.set_nonblocking(true)?;
@@ -377,38 +439,57 @@ pub async fn run_async_varlink<B: SysFsBackend + Send + 'static>(
     loop {
         let (mut stream, _) = listener.accept().await?;
         // Authenticate before taking a connection slot, so unauthorized local users
-        // cannot exhaust the slots and lock legitimate clients out.
+        // cannot exhaust slots and lock legitimate clients out.
         let creds = match get_peer_credentials_fd(stream.as_raw_fd()) {
             Ok(c) if acl.can_read(&c) => c,
             Ok(_) => {
                 let resp = encode_error_response("org.usbguardrs.PermissionDenied", "access denied");
-                let _ = tokio::time::timeout(Duration::from_secs(1), stream.write_all(&resp)).await;
+                let _ = stream.try_write(&resp);
                 continue;
             }
             Err(e) => {
                 let resp = encode_error_response("org.usbguardrs.AuthError", &e.to_string());
-                let _ = tokio::time::timeout(Duration::from_secs(1), stream.write_all(&resp)).await;
+                let _ = stream.try_write(&resp);
                 continue;
             }
         };
-        if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CLIENTS {
-            active.fetch_sub(1, Ordering::AcqRel);
+
+        let uid = creds.identity.uid;
+        let acquired = if let Ok(mut guard) = tracker.lock() {
+            let uid_count = guard.per_uid.get(&uid).copied().unwrap_or(0);
+            let within_global = guard.total < MAX_CONCURRENT_CLIENTS;
+            let within_uid = uid == 0 || uid_count < MAX_CONCURRENT_PER_UID;
+            if within_global && within_uid {
+                guard.total = guard.total.saturating_add(1);
+                *guard.per_uid.entry(uid).or_insert(0) = uid_count.saturating_add(1);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !acquired {
             let resp = encode_error_response("org.usbguardrs.Busy", "too many concurrent clients");
-            let _ = tokio::time::timeout(Duration::from_secs(1), stream.write_all(&resp)).await;
+            let _ = stream.try_write(&resp);
             continue;
         }
+        let slot_guard = ConnSlotGuard {
+            tracker: Arc::clone(&tracker),
+            uid,
+        };
 
         let reconciler = Arc::clone(&reconciler);
-        let active_cl = Arc::clone(&active);
         let acl = acl.clone();
         let policy_path = policy_path.clone();
 
         tokio::task::spawn(async move {
+            let _slot_guard = slot_guard;
             let io_result = tokio::time::timeout(CLIENT_DEADLINE, async {
                 let mut buf = Vec::with_capacity(256);
-                let mut byte = [0u8; 1];
+                let mut chunk = [0u8; 1024];
                 loop {
-                    match stream.read(&mut byte).await {
+                    match stream.read(&mut chunk).await {
                         Ok(0) => {
                             let resp = encode_error_response(
                                 "org.varlink.service.InvalidParameter",
@@ -417,9 +498,23 @@ pub async fn run_async_varlink<B: SysFsBackend + Send + 'static>(
                             let _ = stream.write_all(&resp).await;
                             return;
                         }
-                        Ok(_) if byte[0] == 0 => break,
-                        Ok(_) => {
-                            if buf.len() >= MAX_VARLINK_MESSAGE_BYTES {
+                        Ok(n) => {
+                            let slice = chunk.get(..n).unwrap_or(&[]);
+                            if let Some(nul_pos) = slice.iter().position(|&b| b == 0) {
+                                let tail = slice.get(..nul_pos).unwrap_or(&[]);
+                                if buf.len().saturating_add(tail.len()) > MAX_VARLINK_MESSAGE_BYTES
+                                {
+                                    let resp = encode_error_response(
+                                        "org.varlink.service.InvalidParameter",
+                                        "Varlink message exceeded 64 KiB limit",
+                                    );
+                                    let _ = stream.write_all(&resp).await;
+                                    return;
+                                }
+                                buf.extend_from_slice(tail);
+                                break;
+                            }
+                            if buf.len().saturating_add(slice.len()) > MAX_VARLINK_MESSAGE_BYTES {
                                 let resp = encode_error_response(
                                     "org.varlink.service.InvalidParameter",
                                     "Varlink message exceeded 64 KiB limit",
@@ -427,7 +522,7 @@ pub async fn run_async_varlink<B: SysFsBackend + Send + 'static>(
                                 let _ = stream.write_all(&resp).await;
                                 return;
                             }
-                            buf.push(byte[0]);
+                            buf.extend_from_slice(slice);
                         }
                         Err(_) => return,
                     }
@@ -464,7 +559,6 @@ pub async fn run_async_varlink<B: SysFsBackend + Send + 'static>(
             })
             .await;
             let _ = io_result;
-            active_cl.fetch_sub(1, Ordering::AcqRel);
         });
     }
 }
@@ -569,5 +663,34 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3), "deadline not enforced");
         drop(server);
         let _ = writer.join();
+    }
+
+    #[test]
+    fn get_audit_log_never_exceeds_64kib_varlink_frame_limit() {
+        let actor = PeerIdentity { uid: 0, gid: 0, pid: 1 };
+        let mut reconciler = Reconciler::new(MockSysFs::new(), Policy::default(), actor, false);
+        let now = Instant::now();
+        // Push 400 policy-reload audit records (well over 256 and > 64 KiB if uncapped).
+        for _ in 0..400 {
+            reconciler.reload_policy(Policy::default(), actor, now).unwrap();
+        }
+        let creds = PeerCredentials {
+            identity: actor,
+            supplementary_gids: Vec::new(),
+        };
+        let resp = dispatch_varlink(
+            &VarlinkMethod::GetAuditLog,
+            &creds,
+            &mut reconciler,
+            &VarlinkAcl::default(),
+            Path::new("/nonexistent"),
+            PolicyLoadOptions::default(),
+            now,
+        );
+        assert!(
+            resp.len() <= MAX_VARLINK_MESSAGE_BYTES,
+            "GetAuditLog response ({} bytes) exceeded 64 KiB Varlink frame limit",
+            resp.len()
+        );
     }
 }

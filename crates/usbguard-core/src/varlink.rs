@@ -93,6 +93,11 @@ pub fn parse_request(raw: &[u8]) -> Result<VarlinkMethod, VarlinkError> {
                 )));
             }
             let reason = extract_json_string(&params, "reason")?.unwrap_or_default();
+            if reason.len() > 256 {
+                return Err(VarlinkError::InvalidParameter(String::from(
+                    "reason must be at most 256 bytes",
+                )));
+            }
             Ok(VarlinkMethod::SetTemporaryOverride {
                 hash,
                 action,
