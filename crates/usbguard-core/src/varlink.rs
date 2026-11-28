@@ -1,0 +1,388 @@
+//! Pure, `#![forbid(unsafe_code)]` Varlink protocol codec (`org.usbguardrs.Manager`).
+//!
+//! Wire format per the Varlink specification: UTF-8 JSON objects delimited by a
+//! single NUL byte (`0x00`), capped at `MAX_VARLINK_MESSAGE_BYTES` (64 KiB) to
+//! prevent memory exhaustion DoS.
+
+use std::fmt;
+
+use crate::policy::Action;
+
+pub const MAX_VARLINK_MESSAGE_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VarlinkMethod {
+    ListDevices,
+    ListRules,
+    GetAuditLog,
+    ReloadPolicy,
+    SetTemporaryOverride {
+        hash: String,
+        action: Action,
+        ttl_secs: u64,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VarlinkError {
+    MessageTooLarge,
+    InvalidUtf8,
+    InvalidJson(String),
+    UnknownMethod(String),
+    InvalidParameter(String),
+}
+
+impl fmt::Display for VarlinkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for VarlinkError {}
+
+/// Parses a single Varlink JSON request (without trailing NUL).
+pub fn parse_request(raw: &[u8]) -> Result<VarlinkMethod, VarlinkError> {
+    if raw.len() > MAX_VARLINK_MESSAGE_BYTES {
+        return Err(VarlinkError::MessageTooLarge);
+    }
+    let text = std::str::from_utf8(raw).map_err(|_| VarlinkError::InvalidUtf8)?;
+    let trimmed = text.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return Err(VarlinkError::InvalidJson(String::from(
+            "expected JSON object",
+        )));
+    }
+
+    let method = extract_json_string(trimmed, "method")?
+        .ok_or_else(|| VarlinkError::InvalidJson(String::from("missing 'method'")))?;
+
+    match method.as_str() {
+        "org.usbguardrs.Manager.ListDevices" => Ok(VarlinkMethod::ListDevices),
+        "org.usbguardrs.Manager.ListRules" => Ok(VarlinkMethod::ListRules),
+        "org.usbguardrs.Manager.GetAuditLog" => Ok(VarlinkMethod::GetAuditLog),
+        "org.usbguardrs.Manager.ReloadPolicy" => Ok(VarlinkMethod::ReloadPolicy),
+        "org.usbguardrs.Manager.SetTemporaryOverride" => {
+            let params = extract_json_object(trimmed, "parameters")?
+                .ok_or_else(|| VarlinkError::InvalidParameter(String::from("missing 'parameters'")))?;
+            let hash = extract_json_string(&params, "hash")?
+                .ok_or_else(|| VarlinkError::InvalidParameter(String::from("missing 'hash'")))?;
+            let action_str = extract_json_string(&params, "action")?
+                .ok_or_else(|| VarlinkError::InvalidParameter(String::from("missing 'action'")))?;
+            let action = match action_str.as_str() {
+                "allow" => Action::Allow,
+                "block" => Action::Block,
+                "reject" => Action::Reject,
+                other => {
+                    return Err(VarlinkError::InvalidParameter(format!(
+                        "invalid action '{other}'"
+                    )));
+                }
+            };
+            let ttl_secs = extract_json_u64(&params, "ttl_secs")?.ok_or_else(|| {
+                VarlinkError::InvalidParameter(String::from("missing 'ttl_secs'"))
+            })?;
+            if ttl_secs == 0 || ttl_secs > 86_400 {
+                return Err(VarlinkError::InvalidParameter(String::from(
+                    "ttl_secs must be between 1 and 86400",
+                )));
+            }
+            let reason = extract_json_string(&params, "reason")?.unwrap_or_default();
+            Ok(VarlinkMethod::SetTemporaryOverride {
+                hash,
+                action,
+                ttl_secs,
+                reason,
+            })
+        }
+        other => Err(VarlinkError::UnknownMethod(other.to_owned())),
+    }
+}
+
+/// Encodes a Varlink request with trailing NUL framing byte.
+#[must_use]
+pub fn encode_request(method: &VarlinkMethod) -> Vec<u8> {
+    let mut out = String::with_capacity(128);
+    match method {
+        VarlinkMethod::ListDevices => {
+            out.push_str(r#"{"method":"org.usbguardrs.Manager.ListDevices","parameters":{}}"#);
+        }
+        VarlinkMethod::ListRules => {
+            out.push_str(r#"{"method":"org.usbguardrs.Manager.ListRules","parameters":{}}"#);
+        }
+        VarlinkMethod::GetAuditLog => {
+            out.push_str(r#"{"method":"org.usbguardrs.Manager.GetAuditLog","parameters":{}}"#);
+        }
+        VarlinkMethod::ReloadPolicy => {
+            out.push_str(r#"{"method":"org.usbguardrs.Manager.ReloadPolicy","parameters":{}}"#);
+        }
+        VarlinkMethod::SetTemporaryOverride {
+            hash,
+            action,
+            ttl_secs,
+            reason,
+        } => {
+            let act = match action {
+                Action::Allow => "allow",
+                Action::Block => "block",
+                Action::Reject => "reject",
+            };
+            out.push_str(
+                r#"{"method":"org.usbguardrs.Manager.SetTemporaryOverride","parameters":{"hash":"#,
+            );
+            push_json_str(&mut out, hash);
+            out.push_str(r#","action":"#);
+            push_json_str(&mut out, act);
+            out.push_str(r#","ttl_secs":"#);
+            out.push_str(&ttl_secs.to_string());
+            out.push_str(r#","reason":"#);
+            push_json_str(&mut out, reason);
+            out.push_str("}}");
+        }
+    }
+    let mut bytes = out.into_bytes();
+    bytes.push(0);
+    bytes
+}
+
+/// Encodes a Varlink success response (`{"parameters":<raw_json_obj>}\0`).
+#[must_use]
+pub fn encode_ok_response(parameters_json: &str) -> Vec<u8> {
+    let mut bytes = format!("{{\"parameters\":{parameters_json}}}").into_bytes();
+    bytes.push(0);
+    bytes
+}
+
+/// Encodes a Varlink error response (`{"error":"...","parameters":{"message":"..."}}\0`).
+#[must_use]
+pub fn encode_error_response(error_name: &str, message: &str) -> Vec<u8> {
+    let mut out = String::from(r#"{"error":"#);
+    push_json_str(&mut out, error_name);
+    out.push_str(r#","parameters":{"message":"#);
+    push_json_str(&mut out, message);
+    out.push_str("}}");
+    let mut bytes = out.into_bytes();
+    bytes.push(0);
+    bytes
+}
+
+/// Escapes a string as an RFC 8259 JSON string literal.
+pub fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn find_top_level_key<'a>(obj: &'a str, target_key: &str) -> Result<Option<&'a str>, VarlinkError> {
+    let inner = obj
+        .trim()
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .ok_or_else(|| VarlinkError::InvalidJson(String::from("not a JSON object")))?;
+
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        skip_ws(bytes, &mut i);
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes.get(i) == Some(&b',') {
+            i = i.saturating_add(1);
+            continue;
+        }
+        let key = parse_string_at(inner, &mut i)?;
+        skip_ws(bytes, &mut i);
+        if bytes.get(i) != Some(&b':') {
+            return Err(VarlinkError::InvalidJson(String::from("expected ':'")));
+        }
+        i = i.saturating_add(1);
+        skip_ws(bytes, &mut i);
+        let val_start = i;
+        skip_json_value(inner, &mut i)?;
+        if key == target_key {
+            return Ok(inner.get(val_start..i));
+        }
+    }
+    Ok(None)
+}
+
+fn extract_json_string(obj: &str, key: &str) -> Result<Option<String>, VarlinkError> {
+    let Some(raw_val) = find_top_level_key(obj, key)? else {
+        return Ok(None);
+    };
+    let mut pos = 0usize;
+    let s = parse_string_at(raw_val, &mut pos)?;
+    Ok(Some(s))
+}
+
+fn extract_json_object(obj: &str, key: &str) -> Result<Option<String>, VarlinkError> {
+    let Some(raw_val) = find_top_level_key(obj, key)? else {
+        return Ok(None);
+    };
+    let trimmed = raw_val.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return Err(VarlinkError::InvalidJson(format!(
+            "field '{key}' must be an object"
+        )));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn extract_json_u64(obj: &str, key: &str) -> Result<Option<u64>, VarlinkError> {
+    let Some(raw_val) = find_top_level_key(obj, key)? else {
+        return Ok(None);
+    };
+    let n = raw_val
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| VarlinkError::InvalidParameter(format!("field '{key}' must be integer")))?;
+    Ok(Some(n))
+}
+
+fn skip_ws(bytes: &[u8], i: &mut usize) {
+    while let Some(&b) = bytes.get(*i) {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            *i = i.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+}
+
+fn parse_string_at(s: &str, i: &mut usize) -> Result<String, VarlinkError> {
+    let bytes = s.as_bytes();
+    if bytes.get(*i) != Some(&b'"') {
+        return Err(VarlinkError::InvalidJson(String::from(
+            "expected JSON string",
+        )));
+    }
+    *i = i.saturating_add(1);
+    let mut out = String::new();
+    let tail = s
+        .get(*i..)
+        .ok_or_else(|| VarlinkError::InvalidJson(String::from("unexpected EOF")))?;
+    let mut chars = tail.char_indices();
+    while let Some((rel, ch)) = chars.next() {
+        if ch == '"' {
+            *i = i.saturating_add(rel).saturating_add(1);
+            return Ok(out);
+        }
+        if ch == '\\' {
+            let Some((_, esc)) = chars.next() else {
+                return Err(VarlinkError::InvalidJson(String::from(
+                    "unterminated escape",
+                )));
+            };
+            match esc {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => {
+                    return Err(VarlinkError::InvalidJson(format!(
+                        "unsupported escape '\\{other}'"
+                    )));
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Err(VarlinkError::InvalidJson(String::from(
+        "unterminated string",
+    )))
+}
+
+fn skip_json_value(s: &str, i: &mut usize) -> Result<(), VarlinkError> {
+    let bytes = s.as_bytes();
+    match bytes.get(*i) {
+        Some(&b'"') => {
+            let _ = parse_string_at(s, i)?;
+            Ok(())
+        }
+        Some(&b'{') | Some(&b'[') => {
+            let mut depth = 0usize;
+            while *i < bytes.len() {
+                match bytes.get(*i) {
+                    Some(&b'"') => {
+                        let _ = parse_string_at(s, i)?;
+                    }
+                    Some(&b'{') | Some(&b'[') => {
+                        depth = depth.saturating_add(1);
+                        *i = i.saturating_add(1);
+                    }
+                    Some(&b'}') | Some(&b']') => {
+                        depth = depth.saturating_sub(1);
+                        *i = i.saturating_add(1);
+                        if depth == 0 {
+                            return Ok(());
+                        }
+                    }
+                    Some(_) => *i = i.saturating_add(1),
+                    None => break,
+                }
+            }
+            Err(VarlinkError::InvalidJson(String::from(
+                "unterminated composite value",
+            )))
+        }
+        Some(_) => {
+            while let Some(&b) = bytes.get(*i) {
+                if matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                    break;
+                }
+                *i = i.saturating_add(1);
+            }
+            Ok(())
+        }
+        None => Err(VarlinkError::InvalidJson(String::from("missing value"))),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrips_varlink_override_request() {
+        let req = VarlinkMethod::SetTemporaryOverride {
+            hash: "sha256:0123".into(),
+            action: Action::Allow,
+            ttl_secs: 300,
+            reason: "admin \"temp\" grant".into(),
+        };
+        let encoded = encode_request(&req);
+        assert_eq!(encoded.last(), Some(&0));
+        let parsed = parse_request(encoded.strip_suffix(&[0]).unwrap()).unwrap();
+        assert_eq!(parsed, req);
+    }
+
+    #[test]
+    fn rejects_oversized_or_invalid_ttl_varlink_messages() {
+        let huge = vec![b'a'; MAX_VARLINK_MESSAGE_BYTES + 1];
+        assert_eq!(parse_request(&huge), Err(VarlinkError::MessageTooLarge));
+
+        let bad_ttl = br#"{"method":"org.usbguardrs.Manager.SetTemporaryOverride","parameters":{"hash":"x","action":"allow","ttl_secs":0}}"#;
+        assert!(matches!(
+            parse_request(bad_ttl),
+            Err(VarlinkError::InvalidParameter(_))
+        ));
+    }
+}

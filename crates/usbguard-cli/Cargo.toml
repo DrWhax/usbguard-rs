@@ -1,0 +1,14 @@
+[package]
+name = "usbguard-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Operator CLI for validating policies, inspecting USB devices, and explaining policy decisions"
+
+[dependencies]
+usbguard-core = { path = "../usbguard-core" }
+usbguard-sysfs = { path = "../usbguard-sysfs" }
+
+[lints]
+workspace = true

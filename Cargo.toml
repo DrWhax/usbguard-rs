@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/usbguard-core",
+    "crates/usbguard-sysfs",
+    "crates/usbguard-daemon",
+    "crates/usbguard-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+rust-version = "1.85"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "warn"

@@ -1,0 +1,135 @@
+#![forbid(unsafe_code)]
+
+//! Deterministic in-memory `SysFsBackend` for cross-platform testing and replay.
+
+use std::collections::BTreeMap;
+
+use usbguard_core::decision::DeviceDecision;
+use usbguard_core::device::{DeviceSnapshot, RawSysFsDeviceData};
+use usbguard_core::policy::{Action, ControllerAuthorizedDefault, InterfaceAuthorizedDefault};
+
+use crate::{SysFsBackend, SysFsError};
+
+#[derive(Debug, Clone)]
+pub struct MockDeviceEntry {
+    pub raw: RawSysFsDeviceData,
+    pub interface_auth: BTreeMap<u8, bool>,
+    pub removed: bool,
+    pub controller_device_default: Option<ControllerAuthorizedDefault>,
+    pub controller_interface_default: Option<InterfaceAuthorizedDefault>,
+}
+
+#[derive(Debug, Default)]
+pub struct MockSysFs {
+    pub devices: BTreeMap<String, MockDeviceEntry>,
+}
+
+impl MockSysFs {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert_device(&mut self, raw: RawSysFsDeviceData) {
+        let path = raw.sysfs_path.clone();
+        self.devices.insert(
+            path,
+            MockDeviceEntry {
+                raw,
+                interface_auth: BTreeMap::new(),
+                removed: false,
+                controller_device_default: None,
+                controller_interface_default: None,
+            },
+        );
+    }
+}
+
+impl SysFsBackend for MockSysFs {
+    fn list_device_paths(&self) -> Result<Vec<String>, SysFsError> {
+        let mut paths: Vec<String> = self
+            .devices
+            .iter()
+            .filter(|(_, e)| !e.removed)
+            .map(|(p, _)| p.clone())
+            .collect();
+        // Controllers ("usb*") first, then sorted by path length/lexicographically.
+        paths.sort_by(|a, b| {
+            let a_ctrl = a.rsplit('/').next().is_some_and(|n| n.starts_with("usb"));
+            let b_ctrl = b.rsplit('/').next().is_some_and(|n| n.starts_with("usb"));
+            b_ctrl
+                .cmp(&a_ctrl)
+                .then_with(|| a.len().cmp(&b.len()))
+                .then_with(|| a.cmp(b))
+        });
+        Ok(paths)
+    }
+
+    fn read_device(&self, sysfs_path: &str) -> Result<DeviceSnapshot, SysFsError> {
+        let entry = self
+            .devices
+            .get(sysfs_path)
+            .filter(|e| !e.removed)
+            .ok_or_else(|| SysFsError::NotFound(sysfs_path.to_owned()))?;
+        DeviceSnapshot::from_raw(entry.raw.clone())
+            .map_err(|e| SysFsError::InvalidDevice(e.to_string()))
+    }
+
+    fn set_controller_defaults(
+        &mut self,
+        sysfs_path: &str,
+        device_default: ControllerAuthorizedDefault,
+        interface_default: InterfaceAuthorizedDefault,
+    ) -> Result<(), SysFsError> {
+        let entry = self
+            .devices
+            .get_mut(sysfs_path)
+            .ok_or_else(|| SysFsError::NotFound(sysfs_path.to_owned()))?;
+        entry.controller_device_default = Some(device_default);
+        entry.controller_interface_default = Some(interface_default);
+        Ok(())
+    }
+
+    fn apply_decision(
+        &mut self,
+        sysfs_path: &str,
+        decision: &DeviceDecision,
+    ) -> Result<(), SysFsError> {
+        let entry = self
+            .devices
+            .get_mut(sysfs_path)
+            .ok_or_else(|| SysFsError::NotFound(sysfs_path.to_owned()))?;
+
+        match decision.action {
+            Action::Allow => {
+                entry.raw.authorized = true;
+                for iface in &decision.interface_decisions {
+                    entry
+                        .interface_auth
+                        .insert(iface.interface_number, iface.authorized);
+                }
+            }
+            Action::Block => {
+                entry.raw.authorized = false;
+                for iface in &decision.interface_decisions {
+                    entry.interface_auth.insert(iface.interface_number, false);
+                }
+            }
+            Action::Reject => {
+                entry.raw.authorized = false;
+                entry.removed = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn reject_raw_path(&mut self, sysfs_path: &str) -> Result<(), SysFsError> {
+        let entry = self
+            .devices
+            .get_mut(sysfs_path)
+            .ok_or_else(|| SysFsError::NotFound(sysfs_path.to_owned()))?;
+        entry.raw.authorized = false;
+        entry.removed = true;
+        Ok(())
+    }
+}

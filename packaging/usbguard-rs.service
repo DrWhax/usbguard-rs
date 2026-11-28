@@ -1,0 +1,38 @@
+[Unit]
+Description=usbguard-rs USB authorization daemon
+Wants=systemd-udevd.service local-fs.target
+After=local-fs.target
+
+[Service]
+Type=notify
+OOMScoreAdjust=-1000
+ExecStart=/usr/sbin/usbguard-daemon --headless --policy /etc/usbguard-rs/policy.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+
+# Strict systemd hardening (no custom fork/PID file/umask/seccomp needed in binary)
+UMask=0077
+NoNewPrivileges=yes
+AmbientCapabilities=
+CapabilityBoundingSet=CAP_AUDIT_WRITE
+DevicePolicy=closed
+IPAddressDeny=any
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=no
+ProtectSystem=strict
+ReadOnlyPaths=/etc/usbguard-rs
+ReadWritePaths=/sys/bus/usb/devices /sys/devices
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=basic.target

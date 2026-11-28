@@ -1,0 +1,10 @@
+[package]
+name = "usbguard-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Pure, forbid(unsafe_code) USB descriptor parser, device fingerprinting, and policy decision engine"
+
+[lints]
+workspace = true

@@ -1,0 +1,367 @@
+#![forbid(unsafe_code)]
+
+//! Secure policy file/directory loading and atomic persistence.
+//!
+//! Fixes C++ Findings 22 and 24:
+//! - Opens files with `O_NOFOLLOW | O_CLOEXEC` and validates `fstat` on the opened
+//!   handle (no `stat`-before-`open` TOCTOU, no symlink following).
+//! - Verifies regular file type, `uid == 0` ownership (when `require_root_owned`),
+//!   and permissions strictly `0o600` or `0o400` (rejects `0o620`, `0o644`, SUID/SGID).
+//! - Validates parent directories are not group- or world-writable.
+//! - Saves policies atomically via `0o600` temp file + `sync_all()` + `rename()`.
+
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use usbguard_core::config::{PolicyParseError, merge_policies, parse_policy_toml};
+use usbguard_core::policy::Policy;
+
+const MAX_POLICY_FILE_BYTES: u64 = 1024 * 1024; // 1 MiB
+
+#[cfg(target_os = "linux")]
+const O_NOFOLLOW: i32 = 0x20000;
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const O_NOFOLLOW: i32 = 0;
+
+#[cfg(target_os = "linux")]
+const O_CLOEXEC: i32 = 0x80000;
+#[cfg(target_os = "macos")]
+const O_CLOEXEC: i32 = 0x100_0000;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const O_CLOEXEC: i32 = 0;
+
+#[derive(Debug, Clone, Copy)]
+pub struct PolicyLoadOptions {
+    pub check_permissions: bool,
+    pub require_root_owned: bool,
+}
+
+impl Default for PolicyLoadOptions {
+    fn default() -> Self {
+        Self {
+            check_permissions: true,
+            require_root_owned: true,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum PolicyFsError {
+    Io { path: PathBuf, source: std::io::Error },
+    InsecurePermissions { path: PathBuf, detail: String },
+    Parse { path: PathBuf, source: PolicyParseError },
+}
+
+impl fmt::Display for PolicyFsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => write!(f, "{}: I/O error: {source}", path.display()),
+            Self::InsecurePermissions { path, detail } => {
+                write!(f, "{}: insecure file permissions: {detail}", path.display())
+            }
+            Self::Parse { path, source } => write!(f, "{}: {source}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for PolicyFsError {}
+
+/// Loads either a single `policy.toml` file or a directory of `*.toml` policy files
+/// (sorted lexicographically) with strict TOCTOU-free `O_NOFOLLOW` + `fstat` validation.
+pub fn load_policy_path(path: &Path, opts: PolicyLoadOptions) -> Result<Policy, PolicyFsError> {
+    let meta = fs::symlink_metadata(path).map_err(|source| PolicyFsError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    if meta.file_type().is_symlink() {
+        return Err(PolicyFsError::InsecurePermissions {
+            path: path.to_path_buf(),
+            detail: String::from("policy path must not be a symlink"),
+        });
+    }
+
+    if meta.is_dir() {
+        load_policy_dir(path, opts)
+    } else {
+        load_policy_file(path, opts)
+    }
+}
+
+/// Loads a single policy file using `O_NOFOLLOW | O_CLOEXEC` and checks `fstat` on the open FD.
+pub fn load_policy_file(path: &Path, opts: PolicyLoadOptions) -> Result<Policy, PolicyFsError> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_CLOEXEC)
+        .open(path)
+        .map_err(|source| PolicyFsError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+
+    let meta = file.metadata().map_err(|source| PolicyFsError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    if !meta.file_type().is_file() {
+        return Err(PolicyFsError::InsecurePermissions {
+            path: path.to_path_buf(),
+            detail: String::from("not a regular file"),
+        });
+    }
+
+    if opts.check_permissions {
+        validate_file_metadata(path, &meta, opts.require_root_owned)?;
+    }
+
+    if meta.len() > MAX_POLICY_FILE_BYTES {
+        return Err(PolicyFsError::InsecurePermissions {
+            path: path.to_path_buf(),
+            detail: String::from("file exceeds 1 MiB limit"),
+        });
+    }
+
+    let mut content = String::new();
+    Read::by_ref(&mut file)
+        .take(MAX_POLICY_FILE_BYTES.saturating_add(1))
+        .read_to_string(&mut content)
+        .map_err(|source| PolicyFsError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+
+    parse_policy_toml(&content).map_err(|source| PolicyFsError::Parse {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// Loads all `*.toml` files in `dir` in deterministic alphanumeric order and merges them.
+pub fn load_policy_dir(dir: &Path, opts: PolicyLoadOptions) -> Result<Policy, PolicyFsError> {
+    let dir_meta = fs::symlink_metadata(dir).map_err(|source| PolicyFsError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    if !dir_meta.is_dir() {
+        return Err(PolicyFsError::InsecurePermissions {
+            path: dir.to_path_buf(),
+            detail: String::from("expected a directory"),
+        });
+    }
+    if opts.check_permissions {
+        validate_dir_metadata(dir, &dir_meta, opts.require_root_owned)?;
+    }
+
+    let mut files: Vec<PathBuf> = Vec::new();
+    let entries = fs::read_dir(dir).map_err(|source| PolicyFsError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| PolicyFsError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("toml") {
+            files.push(p);
+        }
+    }
+    files.sort();
+
+    let mut iter = files.into_iter();
+    let Some(first) = iter.next() else {
+        return Ok(Policy::default());
+    };
+    let base = load_policy_file(&first, opts)?;
+    let mut fragments = Vec::new();
+    for p in iter {
+        fragments.push(load_policy_file(&p, opts)?);
+    }
+    merge_policies(base, fragments).map_err(|source| PolicyFsError::Parse {
+        path: dir.to_path_buf(),
+        source,
+    })
+}
+
+/// Writes `content` atomically to `dest` with strict `0o600` mode (temp file + `sync_all` + `rename`).
+pub fn write_policy_atomic(dest: &Path, content: &str) -> Result<(), PolicyFsError> {
+    let parent = dest.parent().ok_or_else(|| PolicyFsError::InsecurePermissions {
+        path: dest.to_path_buf(),
+        detail: String::from("destination has no parent directory"),
+    })?;
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| PolicyFsError::InsecurePermissions {
+            path: dest.to_path_buf(),
+            detail: String::from("invalid destination filename"),
+        })?;
+
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    let mut tmp: File = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW | O_CLOEXEC)
+        .open(&tmp_path)
+        .map_err(|source| PolicyFsError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+
+    let write_res = (|| -> Result<(), std::io::Error> {
+        tmp.set_permissions(fs::Permissions::from_mode(0o600))?;
+        tmp.write_all(content.as_bytes())?;
+        tmp.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(source) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(PolicyFsError::Io {
+            path: tmp_path,
+            source,
+        });
+    }
+
+    drop(tmp);
+
+    fs::rename(&tmp_path, dest).map_err(|source| {
+        let _ = fs::remove_file(&tmp_path);
+        PolicyFsError::Io {
+            path: dest.to_path_buf(),
+            source,
+        }
+    })
+}
+
+fn validate_file_metadata(
+    path: &Path,
+    meta: &fs::Metadata,
+    require_root_owned: bool,
+) -> Result<(), PolicyFsError> {
+    if require_root_owned && meta.uid() != 0 {
+        return Err(PolicyFsError::InsecurePermissions {
+            path: path.to_path_buf(),
+            detail: format!("must be owned by uid 0 (found uid {})", meta.uid()),
+        });
+    }
+    let perm = meta.mode() & 0o7777;
+    if perm != 0o600 && perm != 0o400 {
+        return Err(PolicyFsError::InsecurePermissions {
+            path: path.to_path_buf(),
+            detail: format!("mode must be 0600 or 0400 (found {perm:04o})"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_dir_metadata(
+    path: &Path,
+    meta: &fs::Metadata,
+    require_root_owned: bool,
+) -> Result<(), PolicyFsError> {
+    if require_root_owned && meta.uid() != 0 {
+        return Err(PolicyFsError::InsecurePermissions {
+            path: path.to_path_buf(),
+            detail: format!("directory must be owned by uid 0 (found uid {})", meta.uid()),
+        });
+    }
+    let perm = meta.mode() & 0o7777;
+    if (perm & 0o0022) != 0 {
+        return Err(PolicyFsError::InsecurePermissions {
+            path: path.to_path_buf(),
+            detail: format!(
+                "directory must not be group/world writable (found {perm:04o})"
+            ),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("usbguard-rs-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    #[test]
+    fn rejects_world_readable_and_group_writable_and_symlinks() {
+        let dir = temp_dir("perms");
+        let file = dir.join("policy.toml");
+        write_policy_atomic(&file, "version = 1\n").unwrap();
+
+        let opts = PolicyLoadOptions {
+            check_permissions: true,
+            require_root_owned: false,
+        };
+        // 0600 passes
+        assert!(load_policy_path(&file, opts).is_ok());
+
+        // 0620 (C++ umask 0047 bug!) MUST be rejected
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o620)).unwrap();
+        assert!(matches!(
+            load_policy_path(&file, opts),
+            Err(PolicyFsError::InsecurePermissions { .. })
+        ));
+
+        // 0644 MUST be rejected
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            load_policy_path(&file, opts),
+            Err(PolicyFsError::InsecurePermissions { .. })
+        ));
+
+        // Symlink MUST be rejected even when target is 0600
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("link.toml");
+        symlink(&file, &link).unwrap();
+        assert!(matches!(
+            load_policy_path(&link, opts),
+            Err(PolicyFsError::InsecurePermissions { .. })
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_and_merges_sorted_policy_dir() {
+        let dir = temp_dir("dirmerge");
+        write_policy_atomic(
+            &dir.join("10-base.toml"),
+            "version = 1\n[[rules]]\nid = \"r1\"\naction = \"allow\"\nvendor_id = \"1050\"\n",
+        )
+        .unwrap();
+        write_policy_atomic(
+            &dir.join("20-extra.toml"),
+            "version = 1\n[[rules]]\nid = \"r2\"\naction = \"reject\"\nvendor_id = \"dead\"\n",
+        )
+        .unwrap();
+
+        let opts = PolicyLoadOptions {
+            check_permissions: true,
+            require_root_owned: false,
+        };
+        let policy = load_policy_path(&dir, opts).unwrap();
+        assert_eq!(policy.rules.len(), 2);
+        assert_eq!(policy.rules.first().unwrap().id, "r1");
+        assert_eq!(policy.rules.get(1).unwrap().id, "r2");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

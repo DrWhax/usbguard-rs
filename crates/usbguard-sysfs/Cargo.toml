@@ -1,0 +1,13 @@
+[package]
+name = "usbguard-sysfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Thin Linux SysFS and NETLINK_KOBJECT_UEVENT boundary with cross-platform mock backend"
+
+[dependencies]
+usbguard-core = { path = "../usbguard-core" }
+
+[lints]
+workspace = true

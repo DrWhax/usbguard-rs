@@ -1,0 +1,252 @@
+//! Single-threaded async D-Bus + async Polkit control plane (`org.usbguardrs1`).
+//!
+//! Fixes C++ Findings 07, 08, and 19:
+//! - Pure-Rust `zbus` on a `current_thread` Tokio runtime (no GLib, no separate bridge daemon).
+//! - Asynchronous `org.freedesktop.PolicyKit1.Authority.CheckAuthorization` using the safe
+//!   `system-bus-name` subject, bounded by a 30-second timeout and per-UID `AuthRateLimiter`.
+//! - Never holds internal locks across `.await` points.
+//! - Emits UTF-8-safe data only; signal reception restricted by `packaging/org.usbguardrs1.conf`.
+
+#![cfg(feature = "desktop")]
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use usbguard_core::audit::PeerIdentity;
+use usbguard_core::hash::DeviceHash;
+use usbguard_core::policy::Action;
+use usbguard_sysfs::SysFsBackend;
+use usbguard_sysfs::policy_fs::{PolicyLoadOptions, load_policy_path};
+use zbus::message::{Flags, Header};
+use zbus::zvariant::Value;
+use zbus::{Connection, Proxy, interface};
+
+use crate::control::AuthRateLimiter;
+use crate::reconciler::Reconciler;
+
+const POLKIT_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_IN_FLIGHT_PER_UID: usize = 2;
+
+pub struct DbusManager<B: SysFsBackend + Send + 'static> {
+    reconciler: Arc<Mutex<Reconciler<B>>>,
+    limiter: Arc<Mutex<AuthRateLimiter>>,
+    policy_path: PathBuf,
+    load_opts: PolicyLoadOptions,
+    connection: Connection,
+}
+
+impl<B: SysFsBackend + Send + 'static> DbusManager<B> {
+    #[must_use]
+    pub fn new(
+        reconciler: Arc<Mutex<Reconciler<B>>>,
+        policy_path: PathBuf,
+        load_opts: PolicyLoadOptions,
+        connection: Connection,
+    ) -> Self {
+        Self {
+            reconciler,
+            limiter: Arc::new(Mutex::new(AuthRateLimiter::new(
+                MAX_IN_FLIGHT_PER_UID,
+                POLKIT_TIMEOUT,
+            ))),
+            policy_path,
+            load_opts,
+            connection,
+        }
+    }
+
+    async fn authorize_polkit(
+        &self,
+        header: &Header<'_>,
+        action_id: &str,
+    ) -> zbus::fdo::Result<PeerIdentity> {
+        let sender = header
+            .sender()
+            .ok_or_else(|| zbus::fdo::Error::AuthFailed(String::from("missing D-Bus sender")))?
+            .to_string();
+
+        // Resolve peer UID & PID asynchronously from the D-Bus daemon.
+        let dbus_proxy = Proxy::new(
+            &self.connection,
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+        )
+        .await
+        .map_err(|e| zbus::fdo::Error::AuthFailed(e.to_string()))?;
+
+        let uid: u32 = dbus_proxy
+            .call("GetConnectionUnixUser", &(sender.as_str(),))
+            .await
+            .map_err(|e| zbus::fdo::Error::AuthFailed(e.to_string()))?;
+        let pid: u32 = dbus_proxy
+            .call("GetConnectionUnixProcessID", &(sender.as_str(),))
+            .await
+            .unwrap_or(0);
+
+        let peer = PeerIdentity { uid, gid: 0, pid };
+
+        // Acquire per-UID concurrency ticket (never held across `.await`).
+        let ticket = {
+            let mut guard = self
+                .limiter
+                .lock()
+                .map_err(|_| zbus::fdo::Error::Failed(String::from("limiter lock poisoned")))?;
+            guard.acquire(peer, Instant::now()).map_err(|_| {
+                zbus::fdo::Error::LimitsExceeded(String::from(
+                    "too many concurrent Polkit authorization requests for this user",
+                ))
+            })?
+        };
+
+        let allow_interactive = header.primary().flags().contains(Flags::AllowInteractiveAuth);
+        let flags: u32 = u32::from(allow_interactive);
+
+        let polkit_result = tokio::time::timeout(POLKIT_TIMEOUT, async {
+            let proxy = Proxy::new(
+                &self.connection,
+                "org.freedesktop.PolicyKit1",
+                "/org/freedesktop/PolicyKit1/Authority",
+                "org.freedesktop.PolicyKit1.Authority",
+            )
+            .await?;
+
+            let mut subject_details: HashMap<&str, Value<'_>> = HashMap::new();
+            subject_details.insert("name", Value::from(sender.as_str()));
+            let subject = ("system-bus-name", subject_details);
+            let details: HashMap<&str, &str> = HashMap::new();
+
+            let (is_authorized, _is_challenge, _out_details): (bool, bool, HashMap<String, String>) =
+                proxy
+                    .call(
+                        "CheckAuthorization",
+                        &(subject, action_id, details, flags, ""),
+                    )
+                    .await?;
+            Ok::<bool, zbus::Error>(is_authorized)
+        })
+        .await;
+
+        // Always release the per-UID ticket.
+        if let Ok(mut guard) = self.limiter.lock() {
+            guard.release(ticket);
+        }
+
+        match polkit_result {
+            Ok(Ok(true)) => Ok(peer),
+            Ok(Ok(false)) => Err(zbus::fdo::Error::AccessDenied(String::from(
+                "not authorized by Polkit",
+            ))),
+            Ok(Err(e)) => Err(zbus::fdo::Error::AuthFailed(format!("Polkit error: {e}"))),
+            Err(_) => Err(zbus::fdo::Error::Timeout(String::from(
+                "Polkit authorization timed out",
+            ))),
+        }
+    }
+}
+
+#[interface(name = "org.usbguardrs1.Manager")]
+impl<B: SysFsBackend + Send + 'static> DbusManager<B> {
+    async fn list_devices(&self, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<Vec<String>> {
+        let _peer = self
+            .authorize_polkit(&header, "org.usbguardrs1.Manager.ListDevices")
+            .await?;
+        let guard = self
+            .reconciler
+            .lock()
+            .map_err(|_| zbus::fdo::Error::Failed(String::from("state lock poisoned")))?;
+        let paths = guard
+            .backend()
+            .list_device_paths()
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        let mut out = Vec::new();
+        for p in paths {
+            if let Ok(d) = guard.backend().read_device(&p) {
+                out.push(format!(
+                    "{} {} authorized={} hash={}",
+                    d.port, d.device_id, d.authorized, d.hash
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    async fn list_rules(&self, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<Vec<String>> {
+        let _peer = self
+            .authorize_polkit(&header, "org.usbguardrs1.Manager.ListRules")
+            .await?;
+        let guard = self
+            .reconciler
+            .lock()
+            .map_err(|_| zbus::fdo::Error::Failed(String::from("state lock poisoned")))?;
+        Ok(guard
+            .policy()
+            .rules
+            .iter()
+            .map(|r| format!("{}: {:?}", r.id, r.action))
+            .collect())
+    }
+
+    async fn set_temporary_override(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        hash: String,
+        action: String,
+        ttl_secs: u64,
+        reason: String,
+    ) -> zbus::fdo::Result<()> {
+        let peer = self
+            .authorize_polkit(&header, "org.usbguardrs1.Manager.SetTemporaryOverride")
+            .await?;
+        if ttl_secs == 0 || ttl_secs > 86_400 {
+            return Err(zbus::fdo::Error::InvalidArgs(String::from(
+                "ttl_secs must be between 1 and 86400",
+            )));
+        }
+        let parsed_hash = DeviceHash::parse(&hash)
+            .map_err(|e| zbus::fdo::Error::InvalidArgs(e.to_string()))?;
+        let parsed_action = match action.as_str() {
+            "allow" => Action::Allow,
+            "block" => Action::Block,
+            "reject" => Action::Reject,
+            _ => {
+                return Err(zbus::fdo::Error::InvalidArgs(String::from(
+                    "action must be allow, block, or reject",
+                )));
+            }
+        };
+        let mut guard = self
+            .reconciler
+            .lock()
+            .map_err(|_| zbus::fdo::Error::Failed(String::from("state lock poisoned")))?;
+        guard
+            .set_temporary_override(
+                peer,
+                parsed_hash,
+                parsed_action,
+                Duration::from_secs(ttl_secs),
+                reason,
+                Instant::now(),
+            )
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn reload_policy(&self, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<u32> {
+        let peer = self
+            .authorize_polkit(&header, "org.usbguardrs1.Manager.ReloadPolicy")
+            .await?;
+        let new_policy = load_policy_path(&self.policy_path, self.load_opts)
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        let count = u32::try_from(new_policy.rules.len()).unwrap_or(u32::MAX);
+        let mut guard = self
+            .reconciler
+            .lock()
+            .map_err(|_| zbus::fdo::Error::Failed(String::from("state lock poisoned")))?;
+        guard
+            .reload_policy(new_policy, peer, Instant::now())
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        Ok(count)
+    }
+}

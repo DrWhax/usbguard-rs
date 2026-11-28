@@ -1,0 +1,33 @@
+# usbguard-rs strict policy schema (v1)
+# File permissions MUST be 0600 owned by root:root.
+version = 1
+
+[defaults]
+controller_authorized_default = "none"         # "none" | "internal" | "keep"
+interface_authorized_default = "none"          # "none" | "all"
+implicit_action = "block"                      # "block" | "reject"
+present_device_action = "apply_policy"         # "apply_policy" | "keep" | "block" | "reject"
+present_controller_action = "keep"             # "keep" | "block" | "reject" | "apply_policy"
+
+[[rules]]
+id = "allow-work-yubikey-ccid-only"
+action = "allow"
+vendor_id = "1050"
+product_id = "0407"
+serial = "12345678"
+# hash = "sha256:..."
+# Strict 1-to-1 bipartite matching across all interfaces:
+interfaces = { mode = "exact", patterns = ["03:01:01", "0b:00:00"] }
+# Per-interface authorization: authorize ONLY CCID smartcard, keep HID keyboard blocked
+allow_interfaces = ["0b:00:00"]
+
+[[rules]]
+id = "allow-usb-audio-headsets"
+action = "allow"
+# Subset mode: device must have >=1 interface and EVERY interface must match a listed pattern.
+interfaces = { mode = "subset", patterns = ["01:01:00", "01:02:00"] }
+
+[[rules]]
+id = "reject-mass-storage"
+action = "reject"
+interfaces = { mode = "contains_any", patterns = ["08:*:*"] }

@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+        "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>usbguard-rs</vendor>
+
+  <action id="org.usbguardrs1.Manager.ListDevices">
+    <description>List USB devices managed by usbguard-rs</description>
+    <message>Authentication is required to list managed USB devices</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.usbguardrs1.Manager.ListRules">
+    <description>List the active USBGuard policy rules</description>
+    <message>Authentication is required to inspect the USBGuard policy</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.usbguardrs1.Manager.SetTemporaryOverride">
+    <description>Temporarily allow, block, or reject a USB device</description>
+    <message>Authentication is required to set a temporary USB device override</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.usbguardrs1.Manager.ReloadPolicy">
+    <description>Reload the USBGuard policy from disk</description>
+    <message>Authentication is required to reload the USBGuard policy</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

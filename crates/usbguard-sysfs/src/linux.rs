@@ -1,0 +1,648 @@
+//! Linux SysFS (`O_NOFOLLOW | O_CLOEXEC`) and hardened `NETLINK_KOBJECT_UEVENT` backend.
+//!
+//! Security properties implemented directly against Linux kernel ABIs:
+//! - Sysfs paths canonicalized and verified to stay strictly under `<sysfs_root>/`.
+//! - Single trailing `\n` stripped from sysfs string attributes (no `\r\t\b` over-trimming).
+//! - Per-interface authorization: configures `authorized_default` and
+//!   `interface_authorized_default` on controllers and writes `<dev>:<cfg>.<iface>/authorized`.
+//! - `NETLINK_KOBJECT_UEVENT` bound to `nl_groups = 1, nl_pid = 0`, `SO_PASSCRED = 1`,
+//!   `SO_RCVBUFFORCE` / `SO_RCVBUF` (`c_int`), verifying BOTH `SCM_CREDENTIALS`
+//!   (`pid == 0 && uid == 0 && gid == 0`) AND `peer.nl_pid == 0 && peer.nl_groups == 1`.
+//! - Explicit `UEventWakeup::Overflow` on `ENOBUFS` so the reconciler self-heals via `reconcile_all()`.
+//! - Single-threaded `poll()` loop over `netlink_fd` + `signalfd` (`SIGHUP`/`SIGTERM`/`SIGINT`).
+
+use std::ffi::c_int;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixDatagram;
+use std::path::{Path, PathBuf};
+
+use usbguard_core::decision::DeviceDecision;
+use usbguard_core::device::{DeviceSnapshot, RawSysFsDeviceData};
+use usbguard_core::hash::{DeviceHash, compute_parent_path_hash};
+use usbguard_core::policy::{Action, ControllerAuthorizedDefault, InterfaceAuthorizedDefault};
+use usbguard_core::uevent::{parse_netlink_uevent, parse_sysfs_uevent_file, validate_devpath};
+
+use crate::{SysFsBackend, SysFsError, UEventWakeup};
+
+const O_NOFOLLOW: i32 = 0x20000;
+const O_CLOEXEC: i32 = 0x80000;
+
+const AF_NETLINK: c_int = 16;
+const SOCK_DGRAM: c_int = 2;
+const SOCK_NONBLOCK: c_int = 0x800;
+const SOCK_CLOEXEC: c_int = 0x80000;
+const NETLINK_KOBJECT_UEVENT: c_int = 15;
+
+const SOL_SOCKET: c_int = 1;
+const SO_RCVBUF: c_int = 8;
+const SO_PASSCRED: c_int = 16;
+const SO_RCVBUFFORCE: c_int = 33;
+const SCM_CREDENTIALS: c_int = 2;
+const MSG_DONTWAIT: c_int = 0x40;
+
+const EAGAIN: c_int = 11;
+const ENOBUFS: c_int = 105;
+const EINTR: c_int = 4;
+const POLLIN: i16 = 0x0001;
+
+const SIGHUP: c_int = 1;
+const SIGINT: c_int = 2;
+const SIGTERM: c_int = 15;
+const SIG_BLOCK: c_int = 0;
+const SFD_NONBLOCK: c_int = 0x800;
+const SFD_CLOEXEC: c_int = 0x80000;
+
+#[repr(C)]
+struct SockAddrNl {
+    nl_family: u16,
+    nl_pad: u16,
+    nl_pid: u32,
+    nl_groups: u32,
+}
+
+#[repr(C)]
+struct IoVec {
+    iov_base: *mut u8,
+    iov_len: usize,
+}
+
+#[repr(C)]
+struct MsgHdr {
+    msg_name: *mut core::ffi::c_void,
+    msg_namelen: u32,
+    msg_iov: *mut IoVec,
+    msg_iovlen: usize,
+    msg_control: *mut core::ffi::c_void,
+    msg_controllen: usize,
+    msg_flags: c_int,
+}
+
+#[repr(C)]
+struct CMsgHdr {
+    cmsg_len: usize,
+    cmsg_level: c_int,
+    cmsg_type: c_int,
+}
+
+#[repr(C)]
+struct UCred {
+    pid: i32,
+    uid: u32,
+    gid: u32,
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: RawFd,
+    events: i16,
+    revents: i16,
+}
+
+#[repr(C)]
+struct SigSet {
+    val: [u64; 16],
+}
+
+#[repr(C)]
+struct SignalfdSiginfo {
+    ssi_signo: u32,
+    _pad: [u8; 124],
+}
+
+unsafe extern "C" {
+    fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
+    fn bind(fd: c_int, addr: *const core::ffi::c_void, len: u32) -> c_int;
+    fn setsockopt(
+        fd: c_int,
+        level: c_int,
+        optname: c_int,
+        optval: *const core::ffi::c_void,
+        optlen: u32,
+    ) -> c_int;
+    fn recvmsg(fd: c_int, msg: *mut MsgHdr, flags: c_int) -> isize;
+    fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
+    fn sigemptyset(set: *mut SigSet) -> c_int;
+    fn sigaddset(set: *mut SigSet, signum: c_int) -> c_int;
+    fn sigprocmask(how: c_int, set: *const SigSet, oldset: *mut SigSet) -> c_int;
+    fn signalfd(fd: c_int, mask: *const SigSet, flags: c_int) -> c_int;
+    fn read(fd: c_int, buf: *mut core::ffi::c_void, count: usize) -> isize;
+}
+
+/// Real Linux `/sys` backend with strict path-root validation and per-interface authorization.
+#[derive(Debug)]
+pub struct LinuxSysFs {
+    sysfs_root: PathBuf,
+}
+
+impl LinuxSysFs {
+    #[must_use]
+    pub fn new(sysfs_root: impl Into<PathBuf>) -> Self {
+        Self {
+            sysfs_root: sysfs_root.into(),
+        }
+    }
+
+    fn resolve_device_dir(&self, sysfs_path: &str) -> Result<PathBuf, SysFsError> {
+        validate_devpath(sysfs_path).map_err(|e| SysFsError::InvalidDevice(e.to_string()))?;
+        let rel = sysfs_path.trim_start_matches('/');
+        let joined = self.sysfs_root.join(rel);
+        let canonical = fs::canonicalize(&joined).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                SysFsError::NotFound(sysfs_path.to_owned())
+            } else {
+                SysFsError::Io(format!("{}: {e}", joined.display()))
+            }
+        })?;
+        let root_canon = fs::canonicalize(&self.sysfs_root)
+            .map_err(|e| SysFsError::Io(format!("{}: {e}", self.sysfs_root.display())))?;
+        if !canonical.starts_with(&root_canon) {
+            return Err(SysFsError::InvalidDevice(format!(
+                "path escaped sysfs root: {}",
+                canonical.display()
+            )));
+        }
+        Ok(canonical)
+    }
+
+    fn read_attr_string(dir: &Path, name: &str, optional: bool) -> Result<String, SysFsError> {
+        let p = dir.join(name);
+        let mut f = match OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW | O_CLOEXEC)
+            .open(&p)
+        {
+            Ok(f) => f,
+            Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(String::new());
+            }
+            Err(e) => return Err(SysFsError::Io(format!("{}: {e}", p.display()))),
+        };
+        let mut buf = Vec::new();
+        Read::by_ref(&mut f)
+            .take(4096)
+            .read_to_end(&mut buf)
+            .map_err(|e| SysFsError::Io(format!("{}: {e}", p.display())))?;
+        // Lossy UTF-8 ensures invalid surrogates cannot panic downstream consumers.
+        let s = String::from_utf8_lossy(&buf);
+        // Strip ONLY the single sysfs trailing '\n' (preserves other control bytes in hash).
+        Ok(s.strip_suffix('\n').unwrap_or(&s).to_owned())
+    }
+
+    fn read_attr_bytes(dir: &Path, name: &str) -> Result<Vec<u8>, SysFsError> {
+        let p = dir.join(name);
+        let mut f = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW | O_CLOEXEC)
+            .open(&p)
+            .map_err(|e| SysFsError::Io(format!("{}: {e}", p.display())))?;
+        let mut buf = Vec::new();
+        Read::by_ref(&mut f)
+            .take(65_536)
+            .read_to_end(&mut buf)
+            .map_err(|e| SysFsError::Io(format!("{}: {e}", p.display())))?;
+        Ok(buf)
+    }
+
+    fn write_attr(dir: &Path, name: &str, value: &str) -> Result<(), SysFsError> {
+        let p = dir.join(name);
+        let mut f = OpenOptions::new()
+            .write(true)
+            .custom_flags(O_NOFOLLOW | O_CLOEXEC)
+            .open(&p)
+            .map_err(|e| SysFsError::Io(format!("{}: {e}", p.display())))?;
+        f.write_all(value.as_bytes())
+            .map_err(|e| SysFsError::Io(format!("{}: {e}", p.display())))
+    }
+
+    fn compute_parent_hash(&self, dev_dir: &Path) -> Result<DeviceHash, SysFsError> {
+        let Some(parent_dir) = dev_dir.parent() else {
+            return Err(SysFsError::InvalidDevice(String::from(
+                "sysfs device has no parent directory",
+            )));
+        };
+        let parent_uevent = Self::read_attr_string(parent_dir, "uevent", true)?;
+        let attrs = parse_sysfs_uevent_file(&parent_uevent).unwrap_or_default();
+        if attrs.get("DEVTYPE").map(String::as_str) == Some("usb_device") {
+            let root_canon = fs::canonicalize(&self.sysfs_root)
+                .map_err(|e| SysFsError::Io(e.to_string()))?;
+            if let Ok(rel) = parent_dir.strip_prefix(&root_canon) {
+                let parent_path = format!("/{}", rel.display());
+                if let Ok(parent_snap) = self.read_device(&parent_path) {
+                    return Ok(parent_snap.hash);
+                }
+            }
+        }
+        Ok(compute_parent_path_hash(&parent_dir.display().to_string()))
+    }
+}
+
+impl SysFsBackend for LinuxSysFs {
+    fn list_device_paths(&self) -> Result<Vec<String>, SysFsError> {
+        let bus_dir = self.sysfs_root.join("bus/usb/devices");
+        let root_canon = fs::canonicalize(&self.sysfs_root)
+            .map_err(|e| SysFsError::Io(format!("{}: {e}", self.sysfs_root.display())))?;
+        let entries = fs::read_dir(&bus_dir)
+            .map_err(|e| SysFsError::Io(format!("{}: {e}", bus_dir.display())))?;
+
+        let mut paths = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(canon) = fs::canonicalize(entry.path()) else {
+                continue;
+            };
+            if !canon.starts_with(&root_canon) {
+                continue;
+            }
+            let uevent_txt = Self::read_attr_string(&canon, "uevent", true).unwrap_or_default();
+            let attrs = parse_sysfs_uevent_file(&uevent_txt).unwrap_or_default();
+            if attrs.get("DEVTYPE").map(String::as_str) != Some("usb_device") {
+                continue;
+            }
+            if let Ok(rel) = canon.strip_prefix(&root_canon) {
+                paths.push(format!("/{}", rel.display()));
+            }
+        }
+
+        // Controllers ("usb*") first, then parent-before-child by path length.
+        paths.sort_by(|a, b| {
+            let a_ctrl = a.rsplit('/').next().is_some_and(|n| n.starts_with("usb"));
+            let b_ctrl = b.rsplit('/').next().is_some_and(|n| n.starts_with("usb"));
+            b_ctrl
+                .cmp(&a_ctrl)
+                .then_with(|| a.len().cmp(&b.len()))
+                .then_with(|| a.cmp(b))
+        });
+        Ok(paths)
+    }
+
+    fn read_device(&self, sysfs_path: &str) -> Result<DeviceSnapshot, SysFsError> {
+        let dir = self.resolve_device_dir(sysfs_path)?;
+        let port = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| SysFsError::InvalidDevice(sysfs_path.to_owned()))?
+            .to_owned();
+
+        let name = Self::read_attr_string(&dir, "product", true)?;
+        let serial = Self::read_attr_string(&dir, "serial", true)?;
+        let connect_type = if port.starts_with("usb") {
+            String::new()
+        } else {
+            Self::read_attr_string(&dir, "port/connect_type", true)?
+        };
+        let authorized = Self::read_attr_string(&dir, "authorized", false)? == "1";
+        let raw_descriptors = Self::read_attr_bytes(&dir, "descriptors")?;
+        let parent_hash = self.compute_parent_hash(&dir)?;
+
+        DeviceSnapshot::from_raw(RawSysFsDeviceData {
+            sysfs_path: sysfs_path.to_owned(),
+            port,
+            name,
+            serial,
+            connect_type,
+            parent_hash,
+            authorized,
+            raw_descriptors,
+        })
+        .map_err(|e| SysFsError::InvalidDevice(e.to_string()))
+    }
+
+    fn set_controller_defaults(
+        &mut self,
+        sysfs_path: &str,
+        device_default: ControllerAuthorizedDefault,
+        interface_default: InterfaceAuthorizedDefault,
+    ) -> Result<(), SysFsError> {
+        let dir = self.resolve_device_dir(sysfs_path)?;
+
+        match device_default {
+            ControllerAuthorizedDefault::Keep => {}
+            ControllerAuthorizedDefault::None => Self::write_attr(&dir, "authorized_default", "0")?,
+            ControllerAuthorizedDefault::Internal => {
+                if Self::write_attr(&dir, "authorized_default", "2").is_err()
+                    || Self::read_attr_string(&dir, "authorized_default", true).unwrap_or_default()
+                        != "2"
+                {
+                    // Fail closed if kernel lacks authorized_default=2 support.
+                    Self::write_attr(&dir, "authorized_default", "0")?;
+                }
+            }
+        }
+
+        let iface_val = match interface_default {
+            InterfaceAuthorizedDefault::None => "0",
+            InterfaceAuthorizedDefault::All => "1",
+        };
+        // Best-effort on older kernels lacking interface_authorized_default; ignore ENOENT only.
+        if dir.join("interface_authorized_default").exists() {
+            Self::write_attr(&dir, "interface_authorized_default", iface_val)?;
+        }
+        Ok(())
+    }
+
+    fn apply_decision(
+        &mut self,
+        sysfs_path: &str,
+        decision: &DeviceDecision,
+    ) -> Result<(), SysFsError> {
+        let dir = self.resolve_device_dir(sysfs_path)?;
+        match decision.action {
+            Action::Reject => Self::write_attr(&dir, "remove", "1"),
+            Action::Block => Self::write_attr(&dir, "authorized", "0"),
+            Action::Allow => {
+                Self::write_attr(&dir, "authorized", "1")?;
+                // Apply per-interface authorization when interface subdirectories exist.
+                if let Ok(entries) = fs::read_dir(&dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        let num_str =
+                            Self::read_attr_string(&p, "bInterfaceNumber", true).unwrap_or_default();
+                        let Ok(iface_num) = u8::from_str_radix(num_str.trim(), 16) else {
+                            continue;
+                        };
+                        if let Some(id) = decision
+                            .interface_decisions
+                            .iter()
+                            .find(|d| d.interface_number == iface_num)
+                        {
+                            let val = if id.authorized { "1" } else { "0" };
+                            if p.join("authorized").exists() {
+                                Self::write_attr(&p, "authorized", val)?;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn reject_raw_path(&mut self, sysfs_path: &str) -> Result<(), SysFsError> {
+        let dir = self.resolve_device_dir(sysfs_path)?;
+        Self::write_attr(&dir, "remove", "1")
+    }
+}
+
+/// Hardened Linux `NETLINK_KOBJECT_UEVENT` + `signalfd` event monitor for headless mode.
+pub struct LinuxEventLoop {
+    netlink_fd: OwnedFd,
+    signal_fd: OwnedFd,
+}
+
+impl LinuxEventLoop {
+    /// Opens `NETLINK_KOBJECT_UEVENT` (`nl_groups = 1, nl_pid = 0`, `SO_PASSCRED`, `SO_RCVBUF`)
+    /// and blocks `SIGHUP`/`SIGINT`/`SIGTERM` into a `signalfd`.
+    pub fn new() -> Result<Self, SysFsError> {
+        let netlink_fd = open_uevent_socket()?;
+        let signal_fd = open_signalfd()?;
+        Ok(Self {
+            netlink_fd,
+            signal_fd,
+        })
+    }
+
+    /// Blocks in `poll()` until a verified kernel USB uevent, `ENOBUFS` overflow, or signal arrives.
+    pub fn next_wakeup(&self) -> Result<UEventWakeup, SysFsError> {
+        loop {
+            let mut fds = [
+                PollFd {
+                    fd: self.signal_fd.as_raw_fd(),
+                    events: POLLIN,
+                    revents: 0,
+                },
+                PollFd {
+                    fd: self.netlink_fd.as_raw_fd(),
+                    events: POLLIN,
+                    revents: 0,
+                },
+            ];
+
+            // SAFETY: `fds` is a valid stack array of 2 `PollFd` structs.
+            let rc = unsafe { poll(fds.as_mut_ptr(), fds.len(), -1) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(EINTR) {
+                    continue;
+                }
+                return Err(SysFsError::Io(format!("poll failed: {err}")));
+            }
+
+            if (fds[0].revents & POLLIN) != 0
+                && let Some(sig) = read_signal(self.signal_fd.as_raw_fd())?
+            {
+                return Ok(sig);
+            }
+
+            if (fds[1].revents & POLLIN) != 0
+                && let Some(ev) = recv_verified_uevent(self.netlink_fd.as_raw_fd())?
+            {
+                return Ok(ev);
+            }
+        }
+    }
+}
+
+/// Sends `READY=1` to systemd if `NOTIFY_SOCKET` is set (`Type=notify`).
+pub fn sd_notify_ready() {
+    let Ok(addr) = std::env::var("NOTIFY_SOCKET") else {
+        return;
+    };
+    if let Ok(sock) = UnixDatagram::unbound() {
+        let _ = sock.send_to(b"READY=1", addr);
+    }
+}
+
+fn open_uevent_socket() -> Result<OwnedFd, SysFsError> {
+    // SAFETY: Standard Linux netlink socket creation and setsockopt/bind calls.
+    unsafe {
+        let fd = socket(
+            AF_NETLINK,
+            SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+            NETLINK_KOBJECT_UEVENT,
+        );
+        if fd < 0 {
+            return Err(SysFsError::Io(format!(
+                "socket(AF_NETLINK) failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let owned = OwnedFd::from_raw_fd(fd);
+
+        let one: c_int = 1;
+        if setsockopt(
+            owned.as_raw_fd(),
+            SOL_SOCKET,
+            SO_PASSCRED,
+            (&raw const one).cast(),
+            size_of::<c_int>() as u32,
+        ) != 0
+        {
+            return Err(SysFsError::Io(format!(
+                "setsockopt(SO_PASSCRED) failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        // Pass `c_int` (fixing C++ Finding 16 big-endian `size_t` bug); try SO_RCVBUFFORCE first.
+        let rcvbuf: c_int = 1024 * 1024;
+        if setsockopt(
+            owned.as_raw_fd(),
+            SOL_SOCKET,
+            SO_RCVBUFFORCE,
+            (&raw const rcvbuf).cast(),
+            size_of::<c_int>() as u32,
+        ) != 0
+        {
+            let _ = setsockopt(
+                owned.as_raw_fd(),
+                SOL_SOCKET,
+                SO_RCVBUF,
+                (&raw const rcvbuf).cast(),
+                size_of::<c_int>() as u32,
+            );
+        }
+
+        // Bind to kernel uevent multicast group 1 ONLY (`nl_groups = 1`) and kernel-assigned `nl_pid = 0`.
+        let sa = SockAddrNl {
+            nl_family: AF_NETLINK as u16,
+            nl_pad: 0,
+            nl_pid: 0,
+            nl_groups: 1,
+        };
+        if bind(
+            owned.as_raw_fd(),
+            (&raw const sa).cast(),
+            size_of::<SockAddrNl>() as u32,
+        ) != 0
+        {
+            return Err(SysFsError::Io(format!(
+                "bind(AF_NETLINK) failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        Ok(owned)
+    }
+}
+
+fn open_signalfd() -> Result<OwnedFd, SysFsError> {
+    // SAFETY: Blocks SIGHUP/SIGINT/SIGTERM for this thread and binds them to a signalfd.
+    unsafe {
+        let mut mask = SigSet { val: [0; 16] };
+        sigemptyset(&raw mut mask);
+        sigaddset(&raw mut mask, SIGHUP);
+        sigaddset(&raw mut mask, SIGINT);
+        sigaddset(&raw mut mask, SIGTERM);
+        if sigprocmask(SIG_BLOCK, &raw const mask, core::ptr::null_mut()) != 0 {
+            return Err(SysFsError::Io(format!(
+                "sigprocmask failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let fd = signalfd(-1, &raw const mask, SFD_NONBLOCK | SFD_CLOEXEC);
+        if fd < 0 {
+            return Err(SysFsError::Io(format!(
+                "signalfd failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(OwnedFd::from_raw_fd(fd))
+    }
+}
+
+fn read_signal(fd: RawFd) -> Result<Option<UEventWakeup>, SysFsError> {
+    let mut info = SignalfdSiginfo {
+        ssi_signo: 0,
+        _pad: [0; 124],
+    };
+    // SAFETY: `info` has the exact 128-byte Linux `signalfd_siginfo` layout.
+    let rc = unsafe {
+        read(
+            fd,
+            (&raw mut info).cast(),
+            size_of::<SignalfdSiginfo>(),
+        )
+    };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(EAGAIN) {
+            return Ok(None);
+        }
+        return Err(SysFsError::Io(format!("signalfd read failed: {err}")));
+    }
+    match info.ssi_signo as c_int {
+        SIGHUP => Ok(Some(UEventWakeup::ReloadSignal)),
+        SIGINT | SIGTERM => Ok(Some(UEventWakeup::ShutdownSignal)),
+        _ => Ok(None),
+    }
+}
+
+fn recv_verified_uevent(fd: RawFd) -> Result<Option<UEventWakeup>, SysFsError> {
+    let mut payload = [0u8; 8192];
+    let mut peer = SockAddrNl {
+        nl_family: 0,
+        nl_pad: 0,
+        nl_pid: u32::MAX,
+        nl_groups: 0,
+    };
+    // Aligned control buffer large enough for CMsgHdr + UCred.
+    let mut cmsg_buf = [0usize; 16];
+    let mut iov = IoVec {
+        iov_base: payload.as_mut_ptr(),
+        iov_len: payload.len(),
+    };
+    let mut hdr = MsgHdr {
+        msg_name: (&raw mut peer).cast(),
+        msg_namelen: size_of::<SockAddrNl>() as u32,
+        msg_iov: &raw mut iov,
+        msg_iovlen: 1,
+        msg_control: cmsg_buf.as_mut_ptr().cast(),
+        msg_controllen: size_of_val(&cmsg_buf),
+        msg_flags: 0,
+    };
+
+    // SAFETY: All pointers in `hdr` reference valid stack buffers for the duration of `recvmsg`.
+    let rc = unsafe { recvmsg(fd, &raw mut hdr, MSG_DONTWAIT) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(EAGAIN) => Ok(None),
+            Some(ENOBUFS) => Ok(Some(UEventWakeup::Overflow)),
+            _ => Err(SysFsError::Io(format!("recvmsg failed: {err}"))),
+        };
+    }
+
+    // Defense-in-depth #1: require kernel multicast origin (`nl_pid == 0 && nl_groups == 1`).
+    if peer.nl_pid != 0 || peer.nl_groups != 1 {
+        return Ok(None);
+    }
+
+    // Defense-in-depth #2: require `SCM_CREDENTIALS` with `pid == 0 && uid == 0 && gid == 0`.
+    let cmsg_hdr_size = size_of::<CMsgHdr>();
+    let ucred_size = size_of::<UCred>();
+    if hdr.msg_controllen < cmsg_hdr_size.saturating_add(ucred_size) {
+        return Ok(None);
+    }
+    // SAFETY: `cmsg_buf` is `usize`-aligned and `msg_controllen >= sizeof(CMsgHdr) + sizeof(UCred)`.
+    let (level, ty, cred) = unsafe {
+        let ch = &*(cmsg_buf.as_ptr().cast::<CMsgHdr>());
+        let data_ptr = cmsg_buf.as_ptr().cast::<u8>().add(cmsg_hdr_size);
+        let uc = core::ptr::read_unaligned(data_ptr.cast::<UCred>());
+        (ch.cmsg_level, ch.cmsg_type, uc)
+    };
+    if level != SOL_SOCKET || ty != SCM_CREDENTIALS || cred.pid != 0 || cred.uid != 0 || cred.gid != 0
+    {
+        return Ok(None);
+    }
+
+    let len = usize::try_from(rc).unwrap_or(0);
+    let Some(bytes) = payload.get(..len) else {
+        return Ok(None);
+    };
+    match parse_netlink_uevent(bytes) {
+        Ok(ev) if ev.subsystem == "usb" => Ok(Some(UEventWakeup::Device(ev))),
+        _ => Ok(None),
+    }
+}
