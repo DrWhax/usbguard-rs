@@ -245,8 +245,11 @@ fn run_tray_host_linux(transport: &DaemonTransport, wm: WindowManager) -> ExitCo
 
         // Forward daemon snapshots to the StatusNotifierItem tray icon & menu.
         while let Ok(ev) = ev_rx.try_recv() {
-            if let DaemonEvent::Snapshot { devices, .. } = ev {
-                tray.update_devices(devices);
+            if let DaemonEvent::Snapshot {
+                devices, thunderbolt, ..
+            } = ev
+            {
+                tray.update_devices(devices, thunderbolt);
             }
         }
 

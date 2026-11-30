@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, ViewportCommand};
 use usbguard_core::policy::Action;
 
-use crate::client::{DaemonCommand, DaemonEvent, DaemonTransport, DeviceInfo, RuleInfo};
+use crate::client::{DaemonCommand, DaemonEvent, DaemonTransport, DeviceInfo, RuleInfo, ThunderboltInfo};
 use crate::icon::{describe_interface, has_keyboard_risk};
 use crate::tray::{TrayHandle, UiCommand};
 use crate::wm::WindowManager;
@@ -33,6 +33,7 @@ pub struct UsbGuardApp {
     tray: Option<TrayHandle>,
 
     devices: Vec<DeviceInfo>,
+    thunderbolt: Vec<ThunderboltInfo>,
     rules: Vec<RuleInfo>,
     tab: ActiveTab,
     filter: DeviceFilter,
@@ -65,6 +66,7 @@ impl UsbGuardApp {
             ui_rx,
             tray,
             devices: Vec::new(),
+            thunderbolt: Vec::new(),
             rules: Vec::new(),
             tab: ActiveTab::Devices,
             filter: DeviceFilter::All,
@@ -84,11 +86,16 @@ impl UsbGuardApp {
     fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.ev_rx.try_recv() {
             match ev {
-                DaemonEvent::Snapshot { devices, rules } => {
+                DaemonEvent::Snapshot {
+                    devices,
+                    rules,
+                    thunderbolt,
+                } => {
                     if let Some(ref tray) = self.tray {
-                        tray.update_devices(devices.clone());
+                        tray.update_devices(devices.clone(), thunderbolt.clone());
                     }
                     self.devices = devices;
+                    self.thunderbolt = thunderbolt;
                     if let Some(r) = rules {
                         self.rules = r;
                     }
@@ -131,6 +138,7 @@ impl UsbGuardApp {
             .iter()
             .filter(|d| !d.is_controller && !d.authorized)
             .count()
+            .saturating_add(self.thunderbolt.iter().filter(|t| t.is_blocked()).count())
     }
 
     fn allowed_count(&self) -> usize {
@@ -138,6 +146,193 @@ impl UsbGuardApp {
             .iter()
             .filter(|d| !d.is_controller && d.authorized)
             .count()
+            .saturating_add(self.thunderbolt.iter().filter(|t| t.is_authorized()).count())
+    }
+
+    /// Thunderbolt/USB4 devices: PCIe access, separate actions and Polkit prompts.
+    fn render_thunderbolt_section(&mut self, ui: &mut egui::Ui) {
+        if self.thunderbolt.is_empty() {
+            return;
+        }
+        ui.label(
+            RichText::new("Thunderbolt / USB4 (PCIe access)")
+                .strong()
+                .size(13.0)
+                .color(Color32::from_rgb(170, 190, 235)),
+        );
+        ui.add_space(2.0);
+        let mut list = self.thunderbolt.clone();
+        list.sort_by(|a, b| b.is_blocked().cmp(&a.is_blocked()).then_with(|| a.name.cmp(&b.name)));
+        for tb in &list {
+            if self.filter == DeviceFilter::BlockedOnly && !tb.is_blocked() {
+                continue;
+            }
+            self.render_thunderbolt_card(ui, tb);
+            ui.add_space(6.0);
+        }
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+    }
+
+    fn render_thunderbolt_card(&mut self, ui: &mut egui::Ui, tb: &ThunderboltInfo) {
+        let (badge, badge_bg, border, fill) = if !tb.enforced {
+            (
+                "NOT ENFORCED",
+                Color32::from_rgb(95, 100, 110),
+                Color32::from_rgb(80, 86, 96),
+                Color32::from_rgb(30, 32, 36),
+            )
+        } else if tb.is_authorized() {
+            (
+                "ALLOWED",
+                Color32::from_rgb(32, 140, 94),
+                Color32::from_rgb(46, 130, 96),
+                Color32::from_rgb(28, 34, 34),
+            )
+        } else {
+            (
+                "BLOCKED",
+                Color32::from_rgb(212, 118, 20),
+                Color32::from_rgb(218, 128, 28),
+                Color32::from_rgb(42, 32, 24),
+            )
+        };
+        let muted = Color32::from_rgb(155, 160, 170);
+
+        egui::Frame::NONE
+            .fill(fill)
+            .stroke(Stroke::new(1.0_f32, border))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(10.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    egui::Frame::NONE
+                        .fill(badge_bg)
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(badge).size(10.5).strong().color(Color32::WHITE));
+                        });
+                    ui.label(RichText::new(tb.display_name()).strong().size(14.0));
+                });
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("ID {}", tb.device_id)).monospace().size(11.5));
+                    ui.label(RichText::new(format!("UUID {}…", tb.short_uuid())).monospace().size(11.5));
+                    if let Some(g) = tb.generation {
+                        ui.label(RichText::new(format!("Gen {g}")).size(11.5));
+                    }
+                    ui.label(
+                        RichText::new(format!("{} · security {}", tb.domain, tb.security))
+                            .size(11.0)
+                            .color(muted),
+                    );
+                });
+
+                // Status notes.
+                if let Some(reason) = &tb.not_enforced_reason {
+                    ui.label(
+                        RichText::new(format!("Not enforced: {reason}."))
+                            .size(11.5)
+                            .color(muted),
+                    );
+                }
+                if tb.challenge_failed {
+                    ui.label(
+                        RichText::new(
+                            "Key check failed: this may not be the device you enrolled. It stays blocked until reconnected.",
+                        )
+                        .size(11.5)
+                        .strong()
+                        .color(Color32::from_rgb(240, 110, 110)),
+                    );
+                }
+                if tb.enforced && tb.is_secure() {
+                    let key_text = match (tb.key_supported, tb.key_stored) {
+                        (false, _) => "Device does not support secure connect.",
+                        (true, Some(true)) if tb.authorized == 2 => "Key verified.",
+                        (true, Some(true)) => "Key enrolled.",
+                        (true, Some(false)) => "No key enrolled.",
+                        (true, None) => "Key state unknown.",
+                    };
+                    ui.label(RichText::new(key_text).size(11.5).color(muted));
+                }
+                if let Some(ov) = &tb.override_info {
+                    ui.label(
+                        RichText::new(format!(
+                            "Temporary {} for {} more min.",
+                            ov.action,
+                            ov.expires_in_secs.div_ceil(60)
+                        ))
+                        .size(11.5)
+                        .color(muted),
+                    );
+                }
+                let blocked_by_policy = tb.decision.as_ref().is_some_and(|d| d.action == "block");
+                if tb.enforced && tb.is_authorized() && blocked_by_policy && !tb.revocable {
+                    ui.label(
+                        RichText::new("Blocked by policy, but this computer cannot revoke it: authorized until unplugged.")
+                            .size(11.5)
+                            .color(Color32::from_rgb(240, 160, 50)),
+                    );
+                }
+
+                if !tb.enforced {
+                    return;
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let permanent_label = if tb.is_secure() && tb.key_supported && tb.key_stored != Some(true) {
+                        "Allow Permanently + enroll key"
+                    } else {
+                        "Allow Permanently"
+                    };
+                    if !tb.is_authorized() {
+                        let temp_label = if tb.revocable { "Allow 1h" } else { "Allow until unplugged" };
+                        if ui
+                            .button(temp_label)
+                            .on_hover_text("Gives the device PCIe access without a key check. Nothing is saved.")
+                            .clicked()
+                        {
+                            let _ = self.cmd_tx.send(DaemonCommand::SetThunderboltOverride {
+                                hash: tb.hash.clone(),
+                                action: Action::Allow,
+                                // Without deauthorization support the tunnel stays until
+                                // unplug; the override only covers this connection.
+                                ttl_secs: if tb.revocable { 3600 } else { 300 },
+                                reason: String::from("gui-tb"),
+                            });
+                        }
+                    }
+                    let needs_permanent = !tb.is_authorized()
+                        || tb.decision.as_ref().is_none_or(|d| d.action != "allow" || d.source.starts_with("TemporaryOverride"));
+                    if needs_permanent
+                        && ui
+                            .button(
+                                RichText::new(permanent_label)
+                                    .strong()
+                                    .color(Color32::from_rgb(110, 230, 170)),
+                            )
+                            .clicked()
+                    {
+                        let _ = self.cmd_tx.send(DaemonCommand::AllowThunderboltPermanently { hash: tb.hash.clone() });
+                    }
+                    if tb.is_authorized()
+                        && tb.revocable
+                        && ui
+                            .button(RichText::new("Block 1h").color(Color32::from_rgb(240, 120, 120)))
+                            .clicked()
+                    {
+                        let _ = self.cmd_tx.send(DaemonCommand::SetThunderboltOverride {
+                            hash: tb.hash.clone(),
+                            action: Action::Block,
+                            ttl_secs: 3600,
+                            reason: String::from("gui-tb-block"),
+                        });
+                    }
+                });
+            });
     }
 
     fn render_devices_tab(&mut self, ui: &mut egui::Ui) {
@@ -185,7 +380,7 @@ impl UsbGuardApp {
         // Show blocked devices first so pending approvals are immediately visible.
         filtered.sort_by(|a, b| a.authorized.cmp(&b.authorized).then_with(|| a.port.cmp(&b.port)));
 
-        if filtered.is_empty() {
+        if filtered.is_empty() && self.thunderbolt.is_empty() {
             ui.add_space(16.0);
             ui.centered_and_justified(|ui| {
                 ui.label(
@@ -199,6 +394,7 @@ impl UsbGuardApp {
         egui::ScrollArea::vertical()
             .auto_shrink([false; 2])
             .show(ui, |ui| {
+                self.render_thunderbolt_section(ui);
                 for dev in filtered {
                     self.render_device_card(ui, &dev);
                     ui.add_space(6.0);

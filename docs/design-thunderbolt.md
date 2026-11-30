@@ -1,6 +1,6 @@
 # Design: Thunderbolt / USB4 Device Authorization
 
-Status: phases 1 (read-only), 2 (`user` enforcement) and 3 (`secure` mode) implemented. Phases 4–6 are not implemented.
+Status: phases 1–4 implemented (read-only reporting, `user` enforcement, `secure` mode, control plane and tray). Phases 5 (`boot_acl` clear/sync) and 6 (remaining docs) are not implemented.
 
 ## Goal
 
@@ -167,7 +167,7 @@ Implemented in `crates/usbguard-sysfs/src/tb_keys.rs` (`ThunderboltKeyStore` tra
 
 - `allow` + `key = "required"` + `secure` domain + device not authorized: no key attribute or no stored key → `key_missing`. Stored key → write `key`, then `authorized = 2`. `EKEYREJECTED` → `challenge_failed`; other errors are errors.
 - A failed challenge is remembered for that device (path and hash) until it disappears. Later passes report `challenge_failed` without writing. There is no fallback to `authorized = 1` and no automatic re-enrollment.
-- `Reconciler::enroll_thunderbolt(actor, hash)` is the only enrollment path. It requires an enforced `secure` domain, a device that is not authorized and supports secure connect, an authorized parent, and a policy decision of `allow` with `key = "required"`. It audits `thunderbolt_key_enrolled` with the actor, clears a remembered challenge failure, and runs a Thunderbolt pass (outcome `key_enrolled`). Phase 4 exposes it through D-Bus, Varlink, the CLI and the tray.
+- `Reconciler::enroll_thunderbolt(actor, hash)` is the only enrollment path. It requires an enforced `secure` domain, a device that is not authorized and supports secure connect, an authorized parent, and a policy decision of `allow` with `key = "required"`. It audits `thunderbolt_key_enrolled` with the actor, clears a remembered challenge failure, and runs a Thunderbolt pass (outcome `key_enrolled`). Users reach it through `AllowThunderboltPermanently` (D-Bus, Varlink, `ctl tb-allow-permanent`, the tray).
 
 ## Reconciliation
 
@@ -226,31 +226,34 @@ Both daemons write the same `authorized` attributes. The daemon therefore refuse
 
 ## Control Plane
 
-New methods, so that existing clients and Polkit rules do not change:
+Implemented in phase 4. New methods, so that existing clients and Polkit rules do not change:
 
 | Interface | Method | Polkit action |
 | --- | --- | --- |
-| D-Bus, Varlink | `ListThunderboltDevices` (JSON) | `org.usbguardrs1.Manager.ListDevices` (existing) |
-| D-Bus, Varlink | `SetThunderboltOverride(hash, action, ttl_secs, reason)` | `org.usbguardrs1.Manager.SetThunderboltOverride`, `auth_admin` |
-| D-Bus, Varlink | `AllowThunderboltPermanently(hash, key_mode)` | `org.usbguardrs1.Manager.AllowThunderboltPermanently`, `auth_admin` |
-| D-Bus | `ThunderboltDeviceChanged` signal | — |
+| D-Bus (`ListThunderboltDevicesJson`), Varlink | `ListThunderboltDevices` | `org.usbguardrs1.Manager.ListDevices` (existing); Varlink read access |
+| D-Bus, Varlink | `SetThunderboltOverride(hash, action, ttl_secs, reason)` | `org.usbguardrs1.Manager.SetThunderboltOverride`, `auth_admin`; Varlink modify access |
+| D-Bus, Varlink | `AllowThunderboltPermanently(hash)` | `org.usbguardrs1.Manager.AllowThunderboltPermanently`, `auth_admin`; Varlink modify access |
 
-- The new Polkit actions use `auth_admin` without `_keep`, because PCIe devices are more dangerous than most USB devices.
-- `AllowThunderboltPermanently` writes a rule pinned to `unique_id`, `vendor_id` and `device_id` into `90-gui-allowed.toml`. In a `secure` domain it enrolls a key, with `key = "required"` in the rule.
-- `ListThunderboltDevices` returns: hash, path, domain, security level, names (sanitized), IDs, `unique_id`, generation, authorized state, `boot`, "revocable", "key stored", decision source. It never returns key material.
-- `ListThunderboltDevices` also lists devices on domains that are not enforced (security `none`, `dponly`, `usbonly`, `nopcie`, or Thunderbolt enforcement off because of `boltd` or `enforce = "off"`). These entries have `enforced: false` and the reason. The tray and the CLI show them as "not enforced", without action buttons.
-- Existing USB methods do not change.
+- The Polkit prompts name the device as Thunderbolt, with sanitized IDs and names, the start of its UUID, the domain and its security level, and say that it gets PCIe access.
+- `SetThunderboltOverride`: `allow` or `block`, 1 to 86400 seconds, for an attached device only. It uses its own override store and audit record (`thunderbolt_override_set`). An `allow` override authorizes without a key and never enrolls. The USB `SetTemporaryOverride` now refuses Thunderbolt hashes.
+- `AllowThunderboltPermanently` replaces the planned `key_mode` parameter with a fixed choice: `key = "required"`, or `key = "none"` when the device is on a `secure` domain but has no secure-connect support. It writes a rule pinned to `unique_id`, `vendor_id` and `device_id` (id `allow-gui-tb-<first UUID group>`) into `90-gui-allowed.toml` or the single policy file, unless a rule already allows the device. It clears any temporary override for the device, reloads, runs a pass, and on an enforced `secure` domain enrolls a key when none is stored. Calling it again after `thunderbolt forget` therefore re-enrolls without adding a rule.
+- `ListThunderboltDevices` returns every device on every domain: hash, path, domain, security level, `enforced` and `not_enforced_reason`, `unique_id`, IDs, names, generation, `authorized` (0/1/2), `boot`, `key_supported`, `key_stored`, `revocable`, the current decision (action, key mode, source), an active override with seconds left, and `challenge_failed`. It never contains key material (tested).
+- No separate `ThunderboltDeviceChanged` signal: Thunderbolt uevents already emit the existing `DeviceChanged` signal, and the tray polls.
 
 ### CLI
 
 ```text
-usbguard-cli thunderbolt list
-usbguard-cli thunderbolt allow <hash> [--permanent] [--ttl <secs>]
-usbguard-cli thunderbolt block <hash> [--ttl <secs>]
-usbguard-cli thunderbolt forget <unique_id>
+usbguard-cli thunderbolt list [--sysfs-root P] [--state-dir P]
+usbguard-cli thunderbolt forget <unique_id> [--state-dir P]
+usbguard-cli ctl --socket P tb-list
+usbguard-cli ctl --socket P tb-override <hash> <allow|block> <ttl_secs> [reason]
+usbguard-cli ctl --socket P tb-allow-permanent <hash>
 usbguard-cli generate-policy --thunderbolt
-usbguard-cli validate         # new Thunderbolt warnings
+usbguard-cli validate         # Thunderbolt host and rule warnings
 ```
+
+The planned `thunderbolt allow/block` subcommands became `ctl tb-*` commands, next to the existing USB `ctl` commands, because they need the daemon.
+`generate-policy --thunderbolt` adds allow rules for devices that are authorized now; for devices on `secure` domains it prints a note to enroll them before they reconnect.
 
 `validate` warnings:
 
@@ -258,13 +261,16 @@ usbguard-cli validate         # new Thunderbolt warnings
 - `iommu_dma_protection` is `0`.
 - `boot_acl` is not empty.
 - `bolt.service` is not masked, or `boltd` is running.
-- An `allow` rule has no `unique_id`, or uses `key = "none"` on a `secure` domain.
+- An `allow` rule has no `unique_id`, or uses `key = "none"`.
 
 ### Tray
 
-- A separate "Thunderbolt" section, labelled as PCIe devices.
-- Buttons: "Allow once", "Allow permanently", "Block".
-- Devices that cannot be revoked show "authorized until unplugged".
+- A "Thunderbolt / USB4 (PCIe access)" section at the top of the Devices tab, with badges `ALLOWED`, `BLOCKED` or `NOT ENFORCED` (with the reason and no buttons).
+- Blocked device: `Allow 1h`, or `Allow until unplugged` (5-minute override) when the domain cannot deauthorize; and `Allow Permanently`, labelled `+ enroll key` on a `secure` domain without a stored key.
+- Allowed device that can be revoked: `Block 1h`.
+- Notes for a failed key check, the key state on `secure` domains, an active override, and "authorized until unplugged" when the policy blocks a device the domain cannot revoke.
+- The menubar menu lists blocked Thunderbolt devices with the same two actions, and the icon and counts include them.
+- Desktop notifications for newly blocked Thunderbolt devices (D-Bus mode).
 
 ## Audit Records
 
@@ -305,8 +311,8 @@ Each phase ends with tests passing and can be merged on its own.
 
 1. **Read-only.** Core types and parsing, sysfs reads, `usbguard-cli thunderbolt list`, `validate` warnings, startup domain report. No writes. **Done** (`usbguard-core/src/thunderbolt.rs`, `usbguard-sysfs/src/thunderbolt.rs`, `ThunderboltBackend` trait with Linux and mock implementations). The `validate` warnings about Thunderbolt rules come with phase 2, together with the rules.
 2. **`user` enforcement.** Policy sections, reconciler pass, uevents, audit, `boltd` detection, systemd changes. **Done.** On `secure` domains, `key = "none"` rules work; `key = "required"` rules leave the device blocked with outcome `key_missing` until phase 3. No systemd change was needed: writes resolve under `/sys/devices`, which is already in `ReadWritePaths`. USB permanent-rule writes keep `[thunderbolt]` and `[[thunderbolt_rules]]` (they re-render the whole file or drop-in), with a test.
-3. **`secure` mode.** Key store, enrollment, challenge, `forget`. **Done**, except that enrollment cannot be triggered from outside the daemon until phase 4.
-4. **Control plane.** D-Bus, Varlink, Polkit, CLI `allow`/`block`, `generate-policy --thunderbolt`, tray.
+3. **`secure` mode.** Key store, enrollment, challenge, `forget`. **Done**; enrollment is reachable through phase 4's `AllowThunderboltPermanently`.
+4. **Control plane.** D-Bus, Varlink, Polkit, CLI `allow`/`block`, `generate-policy --thunderbolt`, tray. **Done.**
 5. **`boot_acl`.** `clear` and `sync`.
 6. **Docs.**
 

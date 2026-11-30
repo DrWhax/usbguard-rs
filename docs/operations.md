@@ -128,7 +128,34 @@ sudo usbguard-cli ctl --socket /run/usbguard-rs/control.sock \
 # Permanently allow a connected device (writes strict 0600 rule and reloads)
 sudo usbguard-cli ctl --socket /run/usbguard-rs/control.sock \
   allow-permanent sha256:<64-hex> [--with-port]
+
+# Thunderbolt/USB4: list devices with their enforcement and key state
+sudo usbguard-cli ctl --socket /run/usbguard-rs/control.sock tb-list
+
+# Thunderbolt: temporarily allow or block (allow never enrolls a key)
+sudo usbguard-cli ctl --socket /run/usbguard-rs/control.sock \
+  tb-override sha256:<64-hex> allow 3600 "desk dock"
+
+# Thunderbolt: permanently allow (writes a [[thunderbolt_rules]] entry; on a
+# secure domain also enrolls a key). Run it again after `thunderbolt forget`
+# to enroll a new key.
+sudo usbguard-cli ctl --socket /run/usbguard-rs/control.sock \
+  tb-allow-permanent sha256:<64-hex>
 ```
+
+### `thunderbolt`
+
+```bash
+# Domains (security level, IOMMU DMA protection, deauthorization, boot ACL),
+# devices and host warnings. Reads /sys directly; no daemon needed.
+usbguard-cli thunderbolt list
+
+# Delete a device's stored secure-connect key. On a secure domain it then
+# stays blocked until it is enrolled again.
+sudo usbguard-cli thunderbolt forget <unique_id>
+```
+
+`generate-policy --thunderbolt` adds an allow rule for every Thunderbolt device that is authorized now.
 
 ## Using the Menubar GUI (`usbguard-tray`)
 
@@ -155,6 +182,8 @@ usbguard-tray --session-bus
 - An amber shield with a red dot shows that one or more USB devices wait for approval.
 - Left-click the tray icon to show or hide the popup window.
 - Right-click the tray icon to approve blocked devices directly from the menubar (`Allow for 15 minutes`, `Allow for 1 hour`, `Allow permanently`, or `Reject device`).
+- Thunderbolt and USB4 devices have their own section at the top of the Devices tab, labelled as PCIe access. Devices on domains the daemon does not enforce are shown as `NOT ENFORCED`, with the reason and no buttons.
+- For a blocked Thunderbolt device: `Allow 1h` (or `Allow until unplugged` when the computer cannot revoke Thunderbolt access) and `Allow Permanently` (`+ enroll key` on a `secure` domain). An allowed device that can be revoked also has `Block 1h`. These use separate Polkit actions from the USB buttons.
 - When you click `Allow Permanently`, the daemon reads the live device from `/sys`, builds a strict hash-pinned and exact-interface rule, writes it atomically with mode `0600` (into `90-gui-allowed.toml` for a policy directory or into `policy.toml` for a single file), reloads policy, and authorizes the device.
 
 ## Control Planes
@@ -173,6 +202,9 @@ Methods:
 - `org.usbguardrs.Manager.ReloadPolicy` (modify access)
 - `org.usbguardrs.Manager.SetTemporaryOverride` (modify access)
 - `org.usbguardrs.Manager.AllowDevicePermanently` (modify access)
+- `org.usbguardrs.Manager.ListThunderboltDevices` (read access)
+- `org.usbguardrs.Manager.SetThunderboltOverride` (modify access; `action` is `allow` or `block`)
+- `org.usbguardrs.Manager.AllowThunderboltPermanently` (modify access)
 
 ### D-Bus Interface (`org.usbguardrs1`)
 
@@ -189,6 +221,11 @@ Methods and Polkit action IDs:
 | `ReloadPolicy` | `() -> u` | `org.usbguardrs1.Manager.ReloadPolicy` | `auth_admin` |
 | `SetTemporaryOverride` | `(ssts) -> ()` | `org.usbguardrs1.Manager.SetTemporaryOverride` | `auth_admin` |
 | `AllowDevicePermanently` | `(sb) -> s` | `org.usbguardrs1.Manager.AllowDevicePermanently` | `auth_admin` |
+| `ListThunderboltDevicesJson` | `() -> s` | `org.usbguardrs1.Manager.ListDevices` | `yes` |
+| `SetThunderboltOverride` | `(ssts) -> ()` | `org.usbguardrs1.Manager.SetThunderboltOverride` | `auth_admin` |
+| `AllowThunderboltPermanently` | `(s) -> s` | `org.usbguardrs1.Manager.AllowThunderboltPermanently` | `auth_admin` |
+
+The USB methods refuse Thunderbolt device hashes, and the Thunderbolt methods use their own Polkit actions, so a Polkit rule that allows USB approvals does not allow PCIe devices.
 
 The daemon also emits signal `DeviceChanged(s)` on runtime USB events.
 `packaging/org.usbguardrs1.conf` limits signal reception to `root` and the `wheel` group.

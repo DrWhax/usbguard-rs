@@ -7,7 +7,7 @@ use ksni::menu::{StandardItem, SubMenu};
 use ksni::{Icon, MenuItem, ToolTip, Tray};
 use usbguard_core::policy::Action;
 
-use crate::client::{DaemonCommand, DeviceInfo};
+use crate::client::{DaemonCommand, DeviceInfo, ThunderboltInfo};
 use crate::icon::{ICON_SIZE, shield_icon_argb32};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +19,7 @@ pub enum UiCommand {
 
 struct UsbGuardTray {
     devices: Vec<DeviceInfo>,
+    thunderbolt: Vec<ThunderboltInfo>,
     cmd_tx: Sender<DaemonCommand>,
     ui_tx: Sender<UiCommand>,
     wake_ui: Box<dyn Fn() + Send + Sync>,
@@ -30,6 +31,16 @@ struct UsbGuardTray {
                 .iter()
                 .filter(|d| !d.is_controller && !d.authorized)
                 .collect()
+        }
+
+        fn blocked_thunderbolt(&self) -> Vec<&ThunderboltInfo> {
+            self.thunderbolt.iter().filter(|t| t.is_blocked()).collect()
+        }
+
+        fn blocked_total(&self) -> usize {
+            self.blocked_devices()
+                .len()
+                .saturating_add(self.blocked_thunderbolt().len())
         }
 
         fn allowed_devices(&self) -> Vec<&DeviceInfo> {
@@ -46,7 +57,7 @@ struct UsbGuardTray {
         }
 
         fn title(&self) -> String {
-            let blocked = self.blocked_devices().len();
+            let blocked = self.blocked_total();
             if blocked > 0 {
                 format!("usbguard-rs ({blocked} blocked)")
             } else {
@@ -55,7 +66,7 @@ struct UsbGuardTray {
         }
 
         fn icon_pixmap(&self) -> Vec<Icon> {
-            let has_blocked = !self.blocked_devices().is_empty();
+            let has_blocked = self.blocked_total() > 0;
             vec![Icon {
                 width: i32::try_from(ICON_SIZE).unwrap_or(32),
                 height: i32::try_from(ICON_SIZE).unwrap_or(32),
@@ -64,7 +75,7 @@ struct UsbGuardTray {
         }
 
     fn tool_tip(&self) -> ToolTip {
-        let blocked = self.blocked_devices().len();
+        let blocked = self.blocked_total();
         let allowed = self.allowed_devices().len();
         ToolTip {
             title: String::from("usbguard-rs"),
@@ -100,6 +111,53 @@ struct UsbGuardTray {
             .into(),
             MenuItem::Separator,
         ];
+
+        for tb in self.blocked_thunderbolt() {
+            let hash_tmp = tb.hash.clone();
+            let hash_perm = tb.hash.clone();
+            let (temp_label, ttl) = if tb.revocable {
+                ("Allow for 1 hour", 3600)
+            } else {
+                ("Allow until unplugged", 300)
+            };
+            let perm_label = if tb.is_secure() && tb.key_supported && tb.key_stored != Some(true) {
+                "Allow permanently + enroll key"
+            } else {
+                "Allow permanently"
+            };
+            items.push(
+                SubMenu {
+                    label: format!("Blocked Thunderbolt: {} ({})", tb.display_name(), tb.device_id),
+                    submenu: vec![
+                        StandardItem {
+                            label: String::from(temp_label),
+                            activate: Box::new(move |this: &mut Self| {
+                                let _ = this.cmd_tx.send(DaemonCommand::SetThunderboltOverride {
+                                    hash: hash_tmp.clone(),
+                                    action: Action::Allow,
+                                    ttl_secs: ttl,
+                                    reason: String::from("tray-tb"),
+                                });
+                            }),
+                            ..StandardItem::default()
+                        }
+                        .into(),
+                        StandardItem {
+                            label: String::from(perm_label),
+                            activate: Box::new(move |this: &mut Self| {
+                                let _ = this
+                                    .cmd_tx
+                                    .send(DaemonCommand::AllowThunderboltPermanently { hash: hash_perm.clone() });
+                            }),
+                            ..StandardItem::default()
+                        }
+                        .into(),
+                    ],
+                    ..SubMenu::default()
+                }
+                .into(),
+            );
+        }
 
         if blocked.is_empty() {
             items.push(
@@ -311,6 +369,7 @@ struct UsbGuardTray {
         ) -> Self {
             let tray = UsbGuardTray {
                 devices: Vec::new(),
+                thunderbolt: Vec::new(),
                 cmd_tx,
                 ui_tx,
                 wake_ui,
@@ -330,10 +389,11 @@ struct UsbGuardTray {
             self.inner.is_some()
         }
 
-        pub fn update_devices(&self, devices: Vec<DeviceInfo>) {
+        pub fn update_devices(&self, devices: Vec<DeviceInfo>, thunderbolt: Vec<ThunderboltInfo>) {
             if let Some(ref handle) = self.inner {
                 handle.update(move |tray| {
                     tray.devices = devices;
+                    tray.thunderbolt = thunderbolt;
                 });
             }
         }
