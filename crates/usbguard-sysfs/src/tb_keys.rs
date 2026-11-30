@@ -32,6 +32,10 @@ pub trait ThunderboltKeyStore: Send {
     fn remove(&mut self, unique_id: &str) -> Result<bool, SysFsError>;
     /// Generates a new random key.
     fn generate(&mut self) -> Result<ThunderboltKey, SysFsError>;
+    /// Whether a key is stored, without loading it.
+    fn contains(&self, unique_id: &str) -> Result<bool, SysFsError> {
+        self.load(unique_id).map(|k| k.is_some())
+    }
 }
 
 /// Used until the daemon configures a real store: holds no keys and refuses to
@@ -209,6 +213,10 @@ impl ThunderboltKeyStore for FileKeyStore {
 
     fn generate(&mut self) -> Result<ThunderboltKey, SysFsError> {
         random_key(Path::new("/dev/urandom"))
+    }
+
+    fn contains(&self, unique_id: &str) -> Result<bool, SysFsError> {
+        self.has_key(unique_id)
     }
 }
 

@@ -57,6 +57,13 @@ pub enum AuditEventKind {
     },
     /// A Thunderbolt device could not be read or written.
     ThunderboltError { sysfs_path: String, error: String },
+    /// A temporary allow/block for a Thunderbolt device (separate from USB overrides).
+    ThunderboltOverrideSet {
+        hash: String,
+        action: Action,
+        ttl_secs: u64,
+        reason: String,
+    },
     /// A secure-connect key was generated, stored and written to a device.
     ThunderboltKeyEnrolled {
         sysfs_path: String,
@@ -274,6 +281,22 @@ impl AuditRecord {
                 push_json_string(&mut out, &format!("{source:?}"));
                 out.push_str(",\"outcome\":");
                 push_json_string(&mut out, outcome.as_str());
+                out.push('}');
+            }
+            AuditEventKind::ThunderboltOverrideSet {
+                hash,
+                action,
+                ttl_secs,
+                reason,
+            } => {
+                out.push_str("{\"type\":\"thunderbolt_override_set\",\"hash\":");
+                push_json_string(&mut out, hash);
+                out.push_str(",\"action\":");
+                push_json_string(&mut out, action_str(*action));
+                out.push_str(",\"ttl_secs\":");
+                out.push_str(&ttl_secs.to_string());
+                out.push_str(",\"reason\":");
+                push_json_string(&mut out, reason);
                 out.push('}');
             }
             AuditEventKind::ThunderboltKeyEnrolled {

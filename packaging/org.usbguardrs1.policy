@@ -44,6 +44,26 @@
     </defaults>
   </action>
 
+  <action id="org.usbguardrs1.Manager.SetThunderboltOverride">
+    <description>Temporarily allow or block a Thunderbolt/USB4 (PCIe) device</description>
+    <message>Authentication is required to $(override_action) $(device) for $(ttl_secs) seconds. An allowed Thunderbolt device gets PCIe access to this computer.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.usbguardrs1.Manager.AllowThunderboltPermanently">
+    <description>Permanently allow a connected Thunderbolt/USB4 (PCIe) device in the policy</description>
+    <message>Authentication is required to permanently allow $(device). It will get PCIe access to this computer whenever it is connected.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
   <action id="org.usbguardrs1.Manager.ReloadPolicy">
     <description>Reload the USBGuard policy from disk</description>
     <message>Authentication is required to reload the USBGuard policy</message>

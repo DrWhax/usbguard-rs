@@ -80,6 +80,19 @@ impl TempOverrides {
         self.entries.len() < before
     }
 
+    /// Removes the override for `hash`. Returns whether one existed.
+    pub fn remove(&mut self, hash: &DeviceHash) -> bool {
+        self.entries.remove(hash).is_some()
+    }
+
+    /// Whole seconds until the override for `hash` expires (0 when none is active).
+    #[must_use]
+    pub fn remaining_secs(&self, hash: &DeviceHash, now: Instant) -> u64 {
+        self.entries
+            .get(hash)
+            .map_or(0, |e| e.expires_at.saturating_duration_since(now).as_secs())
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()

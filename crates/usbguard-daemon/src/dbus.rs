@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use usbguard_core::audit::PeerIdentity;
 use usbguard_core::hash::DeviceHash;
 use usbguard_core::policy::Action;
-use usbguard_core::varlink::{encode_devices_json, encode_rules_json};
+use usbguard_core::varlink::{encode_devices_json, encode_rules_json, encode_thunderbolt_devices_json};
 use usbguard_sysfs::{SysFsBackend, ThunderboltBackend};
 use usbguard_sysfs::policy_fs::{PolicyLoadOptions, load_policy_path};
 use zbus::message::{Flags, Header};
@@ -130,6 +130,37 @@ impl<B: SysFsBackend + ThunderboltBackend + Send + 'static> DbusManager<B> {
         )
     }
 
+    /// Polkit prompt text for a Thunderbolt device: IDs, sanitized names, the start
+    /// of its UUID and the domain's security level.
+    fn describe_thunderbolt_for_prompt(&self, hash: &DeviceHash) -> String {
+        let Ok(guard) = self.reconciler.lock() else {
+            return String::from("(device state unavailable)");
+        };
+        let Ok(devices) = guard.list_thunderbolt_devices(Instant::now()) else {
+            return String::from("(device list unavailable)");
+        };
+        let Some(st) = devices.iter().find(|s| &s.device.hash == hash) else {
+            return String::from("(device not attached)");
+        };
+        let clean = |s: &str| -> String {
+            s.chars()
+                .filter(|c| !c.is_control() && !matches!(c, '"' | '<' | '>' | '&' | '$'))
+                .take(32)
+                .collect()
+        };
+        let id = |v: Option<u16>| v.map_or_else(|| String::from("----"), |v| format!("{v:04x}"));
+        format!(
+            "Thunderbolt {}:{} \"{} {}\" ({}…) on {} (security {})",
+            id(st.device.vendor),
+            id(st.device.device),
+            clean(&st.device.vendor_name),
+            clean(&st.device.device_name),
+            st.device.unique_id.get(..8).unwrap_or(""),
+            st.domain,
+            st.security
+        )
+    }
+
     async fn authorize_polkit(
         &self,
         header: &Header<'_>,
@@ -189,7 +220,12 @@ impl<B: SysFsBackend + ThunderboltBackend + Send + 'static> DbusManager<B> {
         // authorized cannot make the daemon scan sysfs at an unbounded rate.
         let mut prompt_details: Vec<(&str, String)> = extra_details.to_vec();
         if let Some(h) = device {
-            prompt_details.push(("device", self.describe_device_for_prompt(h)));
+            let description = if action_id.contains("Thunderbolt") {
+                self.describe_thunderbolt_for_prompt(h)
+            } else {
+                self.describe_device_for_prompt(h)
+            };
+            prompt_details.push(("device", description));
         }
 
         let allow_interactive = header.primary().flags().contains(Flags::AllowInteractiveAuth);
@@ -401,6 +437,106 @@ impl<B: SysFsBackend + ThunderboltBackend + Send + 'static> DbusManager<B> {
                 Instant::now(),
             )
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
+    }
+
+    async fn list_thunderbolt_devices_json(&self, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<String> {
+        let _peer = self
+            .authorize_polkit(&header, "org.usbguardrs1.Manager.ListDevices", None, &[])
+            .await?;
+        let guard = self
+            .reconciler
+            .lock()
+            .map_err(|_| zbus::fdo::Error::Failed(String::from("state lock poisoned")))?;
+        let devices = guard
+            .list_thunderbolt_devices(Instant::now())
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        Ok(encode_thunderbolt_devices_json(&devices))
+    }
+
+    async fn set_thunderbolt_override(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        hash: String,
+        action: String,
+        ttl_secs: u64,
+        reason: String,
+    ) -> zbus::fdo::Result<()> {
+        if ttl_secs == 0 || ttl_secs > 86_400 {
+            return Err(zbus::fdo::Error::InvalidArgs(String::from(
+                "ttl_secs must be between 1 and 86400",
+            )));
+        }
+        if reason.len() > MAX_OVERRIDE_REASON_BYTES {
+            return Err(zbus::fdo::Error::InvalidArgs(String::from(
+                "reason must be at most 256 bytes",
+            )));
+        }
+        let parsed_hash = DeviceHash::parse(&hash)
+            .map_err(|e| zbus::fdo::Error::InvalidArgs(e.to_string()))?;
+        let parsed_action = match action.as_str() {
+            "allow" => Action::Allow,
+            "block" => Action::Block,
+            _ => {
+                return Err(zbus::fdo::Error::InvalidArgs(String::from(
+                    "action must be allow or block",
+                )));
+            }
+        };
+        let peer = self
+            .authorize_polkit(
+                &header,
+                "org.usbguardrs1.Manager.SetThunderboltOverride",
+                Some(&parsed_hash),
+                &[
+                    ("override_action", action.clone()),
+                    ("ttl_secs", ttl_secs.to_string()),
+                ],
+            )
+            .await?;
+        let mut guard = self
+            .reconciler
+            .lock()
+            .map_err(|_| zbus::fdo::Error::Failed(String::from("state lock poisoned")))?;
+        guard
+            .set_thunderbolt_override(
+                peer,
+                parsed_hash,
+                parsed_action,
+                Duration::from_secs(ttl_secs),
+                reason,
+                Instant::now(),
+            )
+            .map_err(zbus::fdo::Error::Failed)
+    }
+
+    async fn allow_thunderbolt_permanently(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        hash: String,
+    ) -> zbus::fdo::Result<String> {
+        let parsed_hash = DeviceHash::parse(&hash)
+            .map_err(|e| zbus::fdo::Error::InvalidArgs(e.to_string()))?;
+        let peer = self
+            .authorize_polkit(
+                &header,
+                "org.usbguardrs1.Manager.AllowThunderboltPermanently",
+                Some(&parsed_hash),
+                &[],
+            )
+            .await?;
+        let mut guard = self
+            .reconciler
+            .lock()
+            .map_err(|_| zbus::fdo::Error::Failed(String::from("state lock poisoned")))?;
+        guard
+            .allow_thunderbolt_permanently(
+                peer,
+                parsed_hash,
+                &self.policy_path,
+                self.load_opts,
+                Instant::now(),
+            )
+            .map_err(zbus::fdo::Error::Failed)
     }
 
     async fn reload_policy(&self, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<u32> {

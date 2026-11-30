@@ -726,6 +726,44 @@ pub enum ChallengeResult {
     Rejected,
 }
 
+/// A Thunderbolt device as the control plane reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThunderboltDeviceStatus {
+    pub device: ThunderboltDevice,
+    /// Domain name, e.g. `domain0`.
+    pub domain: String,
+    pub security: SecurityLevel,
+    /// `None` when the daemon enforces policy on the device's domain.
+    pub not_enforced_reason: Option<String>,
+    /// Blocking an authorized device takes effect immediately (domain supports
+    /// deauthorization). Otherwise it lasts until the device is unplugged.
+    pub revocable: bool,
+    /// `None` when the key store could not be checked.
+    pub key_stored: Option<bool>,
+    /// `None` on domains that are not enforced.
+    pub decision: Option<ThunderboltDecision>,
+    /// Active temporary override: action and seconds left.
+    pub override_action: Option<(Action, u64)>,
+    pub challenge_failed: bool,
+}
+
+impl ThunderboltRule {
+    /// Strict allow rule for an attached device: pins `unique_id` and the IDs it reports.
+    #[must_use]
+    pub fn from_device_allow(dev: &ThunderboltDevice, id: String, key: KeyMode) -> Self {
+        Self {
+            id,
+            action: Action::Allow,
+            unique_id: Some(dev.unique_id.clone()),
+            vendor_id: dev.vendor,
+            device_id: dev.device,
+            vendor_name: None,
+            device_name: None,
+            key,
+        }
+    }
+}
+
 /// First matching rule wins; no match blocks. Never returns `Reject`.
 #[must_use]
 pub fn decide_thunderbolt(policy: &ThunderboltPolicy, dev: &ThunderboltDevice) -> ThunderboltDecision {

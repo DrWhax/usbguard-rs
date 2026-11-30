@@ -52,11 +52,11 @@ fn print_help() {
         "usbguard-cli <COMMAND> [OPTIONS]\n\n\
 Commands:\n  \
 validate        <policy.toml|dir> [--strict-perms]   Schema-check and security-lint a policy, and check the host's Thunderbolt setup\n  \
-generate-policy [--sysfs-root P] [--with-port] [--no-hash] [--output <file>]\n                                                     Generate strict v1 TOML policy from attached USB devices\n  \
+generate-policy [--sysfs-root P] [--with-port] [--no-hash] [--thunderbolt] [--output <file>]\n                                                     Generate strict v1 TOML policy from attached USB devices\n  \
 explain         <policy.toml|dir> --id VVVV:PPPP [--interfaces cc:ss:pp,...] [--name S] [--serial S] [--port P] [--hash sha256:...]\n                                                     Deterministically trace device & per-interface decision\n  \
 inspect         [--descriptor <file> --name S --serial S]\n                                                     Inspect Linux /sys USB devices or parse raw descriptor binary\n  \
 inspect-hid     <report_descriptor_file>             Parse HID 1.11 Report Descriptor for Keyboard/Mouse usages\n  \
-ctl             --socket <path> <list-devices|list-rules|audit-log|reload|override <hash> <allow|block|reject> <ttl> [reason]|allow-permanent <hash> [--with-port]>\n                                                     Send a Varlink RPC request to usbguard-daemon\n  \
+ctl             --socket <path> <list-devices|list-rules|audit-log|reload|override <hash> <allow|block|reject> <ttl> [reason]|allow-permanent <hash> [--with-port]\n                 |tb-list|tb-override <hash> <allow|block> <ttl> [reason]|tb-allow-permanent <hash>>\n                                                     Send a Varlink RPC request to usbguard-daemon\n  \
 thunderbolt     list [--sysfs-root P] [--state-dir P]  List Thunderbolt/USB4 domains and devices, and check the host setup\n  \
 thunderbolt     forget <unique_id> [--state-dir P]   Delete a device's stored secure-connect key (it must be enrolled again)\n  \
 version                                              Show version"
@@ -102,6 +102,7 @@ fn cmd_generate_policy(args: &[String]) -> ExitCode {
     let mut sysfs_root = String::from("/sys");
     let mut with_port = false;
     let mut no_hash = false;
+    let mut thunderbolt = false;
     let mut output_file: Option<String> = None;
 
     let mut i = 0usize;
@@ -113,6 +114,10 @@ fn cmd_generate_policy(args: &[String]) -> ExitCode {
             }
             "--no-hash" => {
                 no_hash = true;
+                i = i.saturating_add(1);
+            }
+            "--thunderbolt" => {
+                thunderbolt = true;
                 i = i.saturating_add(1);
             }
             "--sysfs-root" => {
@@ -180,11 +185,20 @@ fn cmd_generate_policy(args: &[String]) -> ExitCode {
         rules.push(PolicyRule::from_device_allow(&dev, id, with_port, !no_hash));
     }
 
-    let policy = Policy {
+    let mut policy = Policy {
         defaults: PolicyDefaults::default(),
         rules,
         ..Policy::default()
     };
+    if thunderbolt {
+        match thunderbolt_allow_rules(&sysfs) {
+            Ok(tb_rules) => policy.thunderbolt.rules = tb_rules,
+            Err(e) => {
+                eprintln!("error: failed to enumerate Thunderbolt devices: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let rendered = render_policy_toml(&policy);
     if let Some(out_path) = output_file {
         if let Err(e) = write_policy_atomic(Path::new(&out_path), &rendered) {
@@ -251,6 +265,42 @@ fn cmd_ctl(args: &[String]) -> ExitCode {
                 reason,
             }
         }
+        Some("tb-list") => VarlinkMethod::ListThunderboltDevices,
+        Some("tb-override") => {
+            let (Some(&hash), Some(&act_str), Some(&ttl_str)) =
+                (rest.get(1), rest.get(2), rest.get(3))
+            else {
+                eprintln!(
+                    "usage: usbguard-cli ctl --socket <path> tb-override <hash> <allow|block> <ttl_secs> [reason]"
+                );
+                return ExitCode::FAILURE;
+            };
+            let action = match act_str {
+                "allow" => Action::Allow,
+                "block" => Action::Block,
+                other => {
+                    eprintln!("error: invalid action '{other}' (allow or block)");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let Ok(ttl_secs) = ttl_str.parse::<u64>() else {
+                eprintln!("error: invalid ttl_secs '{ttl_str}'");
+                return ExitCode::FAILURE;
+            };
+            VarlinkMethod::SetThunderboltOverride {
+                hash: hash.to_owned(),
+                action,
+                ttl_secs,
+                reason: rest.get(4).copied().unwrap_or("cli").to_owned(),
+            }
+        }
+        Some("tb-allow-permanent") => {
+            let Some(&hash) = rest.get(1) else {
+                eprintln!("usage: usbguard-cli ctl --socket <path> tb-allow-permanent <hash>");
+                return ExitCode::FAILURE;
+            };
+            VarlinkMethod::AllowThunderboltPermanently { hash: hash.to_owned() }
+        }
         Some("allow-permanent") => {
             let Some(&hash) = rest.get(1) else {
                 eprintln!(
@@ -266,7 +316,7 @@ fn cmd_ctl(args: &[String]) -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: usbguard-cli ctl --socket <path> <list-devices|list-rules|audit-log|reload|override ...|allow-permanent <hash> [--with-port]>"
+                "usage: usbguard-cli ctl --socket <path> <list-devices|list-rules|audit-log|reload|override ...|allow-permanent <hash> [--with-port]|tb-list|tb-override <hash> <allow|block> <ttl> [reason]|tb-allow-permanent <hash>>"
             );
             return ExitCode::FAILURE;
         }
@@ -758,4 +808,47 @@ usbguard-cli thunderbolt forget <unique_id> [--state-dir P]";
         println!("warning: {w}");
     }
     if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}
+
+/// Allow rules for every Thunderbolt device that is authorized now, pinned to its
+/// `unique_id` and IDs. Devices on `secure` domains get `key = "required"`; they need
+/// an interactive enrollment (`ctl tb-allow-permanent`) before their next connection.
+fn thunderbolt_allow_rules(
+    sysfs: &usbguard_sysfs::linux::LinuxSysFs,
+) -> Result<Vec<usbguard_core::thunderbolt::ThunderboltRule>, usbguard_sysfs::SysFsError> {
+    use usbguard_core::thunderbolt::{KeyMode, SecurityLevel, ThunderboltRule};
+    use usbguard_sysfs::ThunderboltBackend;
+
+    let domains = sysfs.list_thunderbolt_domains()?;
+    let mut rules = Vec::new();
+    for p in sysfs.list_thunderbolt_device_paths()? {
+        let dev = match sysfs.read_thunderbolt_device(&p) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("warning: skipping {p}: {e}");
+                continue;
+            }
+        };
+        if !dev.authorized.is_authorized() {
+            continue;
+        }
+        let secure = domains
+            .iter()
+            .find(|d| p.starts_with(&format!("{}/", d.sysfs_path)))
+            .is_some_and(|d| d.security == SecurityLevel::Secure);
+        let key = if secure && !dev.key_supported {
+            KeyMode::None
+        } else {
+            KeyMode::Required
+        };
+        if secure && dev.key_supported {
+            eprintln!(
+                "note: {} is on a secure domain: enroll it with 'usbguard-cli ctl tb-allow-permanent {}' before reconnecting it",
+                dev.unique_id, dev.hash
+            );
+        }
+        let id = format!("allow-tb-{}", dev.unique_id.split('-').next().unwrap_or("device"));
+        rules.push(ThunderboltRule::from_device_allow(&dev, id, key));
+    }
+    Ok(rules)
 }

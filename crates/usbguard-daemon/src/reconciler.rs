@@ -13,11 +13,11 @@ use usbguard_core::decision::{decide, decide_present};
 use usbguard_core::device::DeviceSnapshot;
 use usbguard_core::hash::DeviceHash;
 use usbguard_core::policy::{Action, InterfaceAuthorizedDefault, Policy, PolicyRule, PresentAction};
-use usbguard_sysfs::policy_fs::{PolicyLoadOptions, append_permanent_rule};
+use usbguard_sysfs::policy_fs::{PolicyLoadOptions, append_permanent_rule, append_permanent_thunderbolt_rule};
 use usbguard_core::thunderbolt::{
     Authorized, BoltStatus, ChallengeResult, EnforceMode, KeyMode, SecurityLevel,
-    ThunderboltDecision, ThunderboltDevice, ThunderboltDomain, ThunderboltOutcome,
-    ThunderboltPolicy, decide_thunderbolt, parse_device_name,
+    ThunderboltDecision, ThunderboltDevice, ThunderboltDeviceStatus, ThunderboltDomain,
+    ThunderboltOutcome, ThunderboltPolicy, decide_thunderbolt, parse_device_name,
 };
 use usbguard_sysfs::tb_keys::{DisabledKeyStore, ThunderboltKeyStore};
 use usbguard_sysfs::{SysFsBackend, SysFsError, ThunderboltBackend};
@@ -55,6 +55,9 @@ pub struct Reconciler<B: SysFsBackend + ThunderboltBackend> {
     tb_challenge_failed: HashSet<(String, DeviceHash)>,
     /// Devices (path, hash) enrolled during their current connection.
     tb_enrolled: HashSet<(String, DeviceHash)>,
+    /// Temporary Thunderbolt allows/blocks, kept apart from USB overrides so the
+    /// USB override API (and its Polkit action) can never authorize PCIe devices.
+    tb_overrides: TempOverrides,
 }
 
 fn live_bolt_status() -> BoltStatus {
@@ -77,6 +80,7 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
             tb_keys: Box::new(DisabledKeyStore),
             tb_challenge_failed: HashSet::new(),
             tb_enrolled: HashSet::new(),
+            tb_overrides: TempOverrides::new(),
         }
     }
 
@@ -156,6 +160,11 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
         }) {
             return Err(SysFsError::InvalidDevice(String::from(
                 "temporary overrides cannot target a USB host controller",
+            )));
+        }
+        if self.find_thunderbolt_device(&hash).is_some() {
+            return Err(SysFsError::InvalidDevice(String::from(
+                "this is a Thunderbolt device: use the Thunderbolt override instead",
             )));
         }
         self.overrides
@@ -267,7 +276,7 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
                 failures.push(format!("{path}: {err}"));
             }
         }
-        match self.reconcile_thunderbolt(mode) {
+        match self.reconcile_thunderbolt(mode, now) {
             Ok(()) => {}
             Err(SysFsError::PartialFailure(detail)) => failures.push(detail),
             Err(err) => failures.push(format!("thunderbolt: {err}")),
@@ -282,11 +291,17 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
     /// Zero-I/O check called by periodic timers: reconciles ONLY if at least one
     /// temporary override actually expired since the last check.
     pub fn expire_overrides_if_needed(&mut self, now: Instant) -> Result<bool, SysFsError> {
-        if self.overrides.is_empty() {
+        if self.overrides.is_empty() && self.tb_overrides.is_empty() {
             return Ok(false);
         }
-        if self.overrides.prune_expired(now) {
+        let usb_expired = self.overrides.prune_expired(now);
+        let tb_expired = self.tb_overrides.prune_expired(now);
+        if usb_expired {
             self.reconcile_all(ReconcileMode::Runtime, now)?;
+            return Ok(true);
+        }
+        if tb_expired {
+            self.reconcile_thunderbolt(ReconcileMode::Runtime, now)?;
             return Ok(true);
         }
         Ok(false)
@@ -337,12 +352,13 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
     /// running, and its security level is `user` or `secure`. Devices on other
     /// domains are never written. Like the USB pass, one failing device never stops
     /// the pass; failures are reported together as [`SysFsError::PartialFailure`].
-    pub fn reconcile_thunderbolt(&mut self, mode: ReconcileMode) -> Result<(), SysFsError> {
+    pub fn reconcile_thunderbolt(&mut self, mode: ReconcileMode, now: Instant) -> Result<(), SysFsError> {
         let domains = self.backend.list_thunderbolt_domains()?;
         if domains.is_empty() {
             self.tb_last_audit.clear();
             return Ok(());
         }
+        let _ = self.tb_overrides.prune_expired(now);
         let bolt = (self.bolt_probe)();
         let tb = self.policy.thunderbolt.clone();
 
@@ -386,7 +402,7 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
                     continue;
                 }
             };
-            let decision = decide_thunderbolt(&tb, &dev);
+            let decision = self.thunderbolt_decision(&tb, &dev, mode, now);
             let parent_ok = parent_is_authorized(&path, &authorized);
             match self.enforce_thunderbolt(&dev, &domain, &decision, mode, parent_ok) {
                 Ok(outcome) => {
@@ -505,6 +521,192 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
         }
     }
 
+    /// Policy decision, or the active temporary override at runtime. An override
+    /// `allow` authorizes without a key and never enrolls.
+    fn thunderbolt_decision(
+        &self,
+        tb: &ThunderboltPolicy,
+        dev: &ThunderboltDevice,
+        mode: ReconcileMode,
+        now: Instant,
+    ) -> ThunderboltDecision {
+        if mode == ReconcileMode::Runtime
+            && let Some(ov) = self.tb_overrides.get_active(&dev.hash, now)
+        {
+            return ThunderboltDecision {
+                action: if ov.action == Action::Allow {
+                    Action::Allow
+                } else {
+                    Action::Block
+                },
+                key: KeyMode::None,
+                source: usbguard_core::decision::DecisionSource::TemporaryOverride { reason: ov.reason },
+            };
+        }
+        decide_thunderbolt(tb, dev)
+    }
+
+    /// The attached Thunderbolt device with `hash`, if any.
+    fn find_thunderbolt_device(&self, hash: &DeviceHash) -> Option<ThunderboltDevice> {
+        let paths = self.backend.list_thunderbolt_device_paths().ok()?;
+        paths
+            .iter()
+            .filter_map(|p| self.backend.read_thunderbolt_device(p).ok())
+            .find(|d| &d.hash == hash)
+    }
+
+    /// Temporary `allow` or `block` for an attached Thunderbolt device. Kept
+    /// apart from USB overrides (different store, audit record and Polkit action).
+    pub fn set_thunderbolt_override(
+        &mut self,
+        actor: PeerIdentity,
+        hash: DeviceHash,
+        action: Action,
+        ttl: std::time::Duration,
+        reason: String,
+        now: Instant,
+    ) -> Result<(), String> {
+        if action == Action::Reject {
+            return Err(String::from("Thunderbolt overrides are allow or block"));
+        }
+        if self.find_thunderbolt_device(&hash).is_none() {
+            return Err(format!("no attached Thunderbolt device matches {hash}"));
+        }
+        self.tb_overrides
+            .insert(hash, action, reason.clone(), ttl, now)
+            .map_err(str::to_owned)?;
+        self.push_audit(AuditRecord {
+            actor,
+            kind: AuditEventKind::ThunderboltOverrideSet {
+                hash: if self.hide_pii {
+                    String::from("<redacted>")
+                } else {
+                    hash.to_string()
+                },
+                action,
+                ttl_secs: ttl.as_secs(),
+                reason,
+            },
+        });
+        // Report device failures through the audit log; the override itself is set.
+        let _ = self.reconcile_thunderbolt(ReconcileMode::Runtime, now);
+        Ok(())
+    }
+
+    /// Permanently allows an attached Thunderbolt device: writes a rule pinned to
+    /// its `unique_id` and IDs (unless a rule already allows it), reloads the
+    /// policy, and on an enforced `secure` domain enrolls a key. Returns the id of
+    /// the rule that allows the device.
+    pub fn allow_thunderbolt_permanently(
+        &mut self,
+        actor: PeerIdentity,
+        hash: DeviceHash,
+        policy_path: &Path,
+        load_opts: PolicyLoadOptions,
+        now: Instant,
+    ) -> Result<String, String> {
+        let dev = self
+            .find_thunderbolt_device(&hash)
+            .ok_or_else(|| format!("no attached Thunderbolt device matches {hash}"))?;
+        let domain = self
+            .backend
+            .list_thunderbolt_domains()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|d| dev.sysfs_path.starts_with(&format!("{}/", d.sysfs_path)))
+            .ok_or_else(|| String::from("device is not under a known Thunderbolt domain"))?;
+        let secure_capable = domain.security == SecurityLevel::Secure && dev.key_supported;
+        // An explicit permanent allow replaces any temporary allow/block.
+        self.tb_overrides.remove(&hash);
+
+        let existing = decide_thunderbolt(&self.policy.thunderbolt, &dev);
+        let rule_id = match (&existing.action, &existing.source) {
+            (Action::Allow, usbguard_core::decision::DecisionSource::MatchedRule { rule_id }) => rule_id.clone(),
+            _ => {
+                let key = if domain.security == SecurityLevel::Secure && !dev.key_supported {
+                    KeyMode::None
+                } else {
+                    KeyMode::Required
+                };
+                let id = format!(
+                    "allow-gui-tb-{}",
+                    dev.unique_id.split('-').next().unwrap_or("device")
+                );
+                let rule = usbguard_core::thunderbolt::ThunderboltRule::from_device_allow(&dev, id, key);
+                let (new_policy, assigned) =
+                    append_permanent_thunderbolt_rule(policy_path, load_opts, rule).map_err(|e| e.to_string())?;
+                self.push_audit(AuditRecord {
+                    actor,
+                    kind: AuditEventKind::PermanentRuleAdded {
+                        hash: hash.to_string(),
+                        rule_id: assigned.clone(),
+                    },
+                });
+                // A failing device must not hide that the rule was written.
+                let _ = self.reload_policy(new_policy, actor, now);
+                assigned
+            }
+        };
+
+        // Apply the rule (and the removed override); then re-read, since this may
+        // have authorized the device (user level).
+        let _ = self.reconcile_thunderbolt(ReconcileMode::Runtime, now);
+        let dev = self.find_thunderbolt_device(&hash).unwrap_or(dev);
+        let decision = decide_thunderbolt(&self.policy.thunderbolt, &dev);
+        if secure_capable
+            && decision.action == Action::Allow
+            && decision.key == KeyMode::Required
+            && !dev.authorized.is_authorized()
+            && !self.tb_keys.contains(&dev.unique_id).unwrap_or(false)
+        {
+            self.enroll_thunderbolt(actor, hash)
+                .map_err(|e| format!("rule {rule_id} allows the device, but key enrollment failed: {e}"))?;
+        }
+        Ok(rule_id)
+    }
+
+    /// Every Thunderbolt device on every domain, with its policy state. Devices
+    /// that cannot be read are left out.
+    pub fn list_thunderbolt_devices(&self, now: Instant) -> Result<Vec<ThunderboltDeviceStatus>, SysFsError> {
+        let domains = self.backend.list_thunderbolt_domains()?;
+        if domains.is_empty() {
+            return Ok(Vec::new());
+        }
+        let bolt = (self.bolt_probe)();
+        let tb = &self.policy.thunderbolt;
+        let mut out = Vec::new();
+        for path in self.backend.list_thunderbolt_device_paths()? {
+            let Some(domain) = domains
+                .iter()
+                .find(|d| path.starts_with(&format!("{}/", d.sysfs_path)))
+            else {
+                continue;
+            };
+            let Ok(dev) = self.backend.read_thunderbolt_device(&path) else {
+                continue;
+            };
+            let reason = domain_not_enforced_reason(tb, &bolt, domain);
+            let decision = reason
+                .is_none()
+                .then(|| self.thunderbolt_decision(tb, &dev, ReconcileMode::Runtime, now));
+            let override_action = self.tb_overrides.get_active(&dev.hash, now).map(|ov| {
+                (ov.action, self.tb_overrides.remaining_secs(&dev.hash, now))
+            });
+            out.push(ThunderboltDeviceStatus {
+                domain: domain.name.clone(),
+                security: domain.security,
+                not_enforced_reason: reason.map(String::from),
+                revocable: domain.deauthorization,
+                key_stored: self.tb_keys.contains(&dev.unique_id).ok(),
+                decision,
+                override_action,
+                challenge_failed: self.tb_challenge_failed.contains(&(dev.sysfs_path.clone(), dev.hash)),
+                device: dev,
+            });
+        }
+        Ok(out)
+    }
+
     /// Interactive secure-connect enrollment for the device with `hash`.
     ///
     /// Requirements: the device is on an enforced `secure` domain, is not
@@ -572,7 +774,7 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
         self.tb_enrolled.insert(id);
         self.push_audit(AuditRecord::thunderbolt_key_enrolled(actor, &dev, self.hide_pii));
         // Children may now be authorized; the pass also records key_enrolled.
-        let _ = self.reconcile_thunderbolt(ReconcileMode::Runtime);
+        let _ = self.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now());
         Ok(dev.unique_id)
     }
 
@@ -1154,6 +1356,7 @@ mod tests {
 
     // ---------------------------------------------------------------- Thunderbolt
 
+    #[allow(clippy::indexing_slicing)]
     mod thunderbolt {
         use usbguard_core::audit::AuditEventKind;
         use usbguard_core::decision::DecisionSource;
@@ -1306,7 +1509,7 @@ mod tests {
             );
             // Child allowed, parent blocked.
             let mut r = rec(m, policy(vec![allow("child", CHILD_UUID, KeyMode::Required)]));
-            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
             assert_eq!(authorized(&r, CHILD), "0");
             assert!(r.backend().tb_writes.is_empty());
             assert!(outcomes(&r).contains(&(CHILD.to_owned(), ThunderboltOutcome::ParentNotAuthorized)));
@@ -1324,7 +1527,7 @@ mod tests {
                     allow("child", CHILD_UUID, KeyMode::Required),
                 ]),
             );
-            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
             let order: Vec<&str> = r.backend().tb_writes.iter().map(|w| w.0.as_str()).collect();
             assert_eq!(order, vec![DOCK, CHILD]);
         }
@@ -1335,7 +1538,7 @@ mod tests {
                 let m = mock(level, true, &[tb_dev(DOCK, DOCK_UUID, "1", false)]);
                 // Policy would block (no rules) and deauthorization is supported.
                 let mut r = rec(m, Policy::default());
-                r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+                r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
                 assert!(r.backend().tb_writes.is_empty(), "{level}");
                 assert!(outcomes(&r).is_empty(), "{level}");
                 assert!(r.audit_log().iter().any(|a| matches!(
@@ -1347,7 +1550,7 @@ mod tests {
             let m = mock("user", true, &[tb_dev(DOCK, DOCK_UUID, "1", false)]);
             let mut r = rec(m, Policy::default());
             r.set_bolt_probe(bolt_running);
-            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
             assert!(r.backend().tb_writes.is_empty());
             assert!(r.audit_log().iter().any(|a| matches!(
                 &a.kind,
@@ -1359,7 +1562,7 @@ mod tests {
             let mut p = Policy::default();
             p.thunderbolt.defaults.enforce = EnforceMode::Off;
             let mut r = rec(m, p);
-            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
             assert!(r.backend().tb_writes.is_empty());
         }
 
@@ -1367,14 +1570,14 @@ mod tests {
         fn blocked_authorized_device_is_deauthorized_only_when_supported() {
             let m = mock("user", true, &[tb_dev(DOCK, DOCK_UUID, "1", false)]);
             let mut r = rec(m, Policy::default());
-            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
             assert_eq!(authorized(&r, DOCK), "0");
             assert_eq!(outcomes(&r), vec![(DOCK.to_owned(), ThunderboltOutcome::Deauthorized)]);
 
             // Reference machine: deauthorization = 0.
             let m = mock("user", false, &[tb_dev(DOCK, DOCK_UUID, "1", false)]);
             let mut r = rec(m, Policy::default());
-            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
             assert_eq!(authorized(&r, DOCK), "1");
             assert!(r.backend().tb_writes.is_empty());
             assert_eq!(outcomes(&r), vec![(DOCK.to_owned(), ThunderboltOutcome::RevokeUnsupported)]);
@@ -1386,11 +1589,11 @@ mod tests {
             let mut p = Policy::default();
             p.thunderbolt.defaults.present_device_action = PresentAction::Keep;
             let mut r = rec(m, p);
-            r.reconcile_thunderbolt(ReconcileMode::InitialEnumeration).unwrap();
+            r.reconcile_thunderbolt(ReconcileMode::InitialEnumeration, Instant::now()).unwrap();
             assert_eq!(authorized(&r, DOCK), "1");
             assert_eq!(outcomes(&r), vec![(DOCK.to_owned(), ThunderboltOutcome::KeptPresent)]);
 
-            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
             assert_eq!(authorized(&r, DOCK), "0");
         }
 
@@ -1399,7 +1602,7 @@ mod tests {
             // key = "required" with no stored key (default store holds none): blocked.
             let m = mock("secure", false, &[tb_dev(DOCK, DOCK_UUID, "0", true)]);
             let mut r = rec(m, policy(vec![allow("dock", DOCK_UUID, KeyMode::Required)]));
-            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
             assert_eq!(authorized(&r, DOCK), "0");
             assert!(r.backend().tb_writes.is_empty());
             assert_eq!(outcomes(&r), vec![(DOCK.to_owned(), ThunderboltOutcome::KeyMissing)]);
@@ -1407,7 +1610,7 @@ mod tests {
             // key = "none": clear the kernel-held key, then authorize with 1.
             let m = mock("secure", false, &[tb_dev(DOCK, DOCK_UUID, "0", true)]);
             let mut r = rec(m, policy(vec![allow("dock", DOCK_UUID, KeyMode::None)]));
-            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
             assert_eq!(
                 r.backend().tb_writes,
                 vec![
@@ -1427,7 +1630,7 @@ mod tests {
             ] {
                 let m = mock("secure", true, &[tb_dev(DOCK, DOCK_UUID, state, true)]);
                 let mut r = rec(m, policy(vec![allow("dock", DOCK_UUID, KeyMode::Required)]));
-                r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+                r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
                 assert_eq!(authorized(&r, DOCK), state);
                 assert!(r.backend().tb_writes.is_empty());
                 assert_eq!(outcomes(&r), vec![(DOCK.to_owned(), expected)]);
@@ -1435,7 +1638,7 @@ mod tests {
             // With key = "none" there is no key to miss.
             let m = mock("secure", true, &[tb_dev(DOCK, DOCK_UUID, "1", true)]);
             let mut r = rec(m, policy(vec![allow("dock", DOCK_UUID, KeyMode::None)]));
-            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
             assert_eq!(outcomes(&r), vec![(DOCK.to_owned(), ThunderboltOutcome::AlreadyAuthorized)]);
         }
 
@@ -1451,14 +1654,14 @@ mod tests {
 
         fn unplug(r: &mut Reconciler<MockSysFs>, path: &str) -> RawThunderboltDevice {
             let raw = r.backend.tb_devices.remove(path).unwrap();
-            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
             raw
         }
 
         fn replug(r: &mut Reconciler<MockSysFs>, mut raw: RawThunderboltDevice) {
             raw.authorized = String::from("0");
             r.backend.tb_devices.insert(raw.sysfs_path.clone(), raw);
-            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
         }
 
         #[test]
@@ -1467,7 +1670,7 @@ mod tests {
                 &[tb_dev(DOCK, DOCK_UUID, "0", true)],
                 vec![allow("dock", DOCK_UUID, KeyMode::Required)],
             );
-            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
             assert_eq!(outcomes(&r), vec![(DOCK.to_owned(), ThunderboltOutcome::KeyMissing)]);
 
             let h = hash_of(&r, DOCK);
@@ -1483,7 +1686,7 @@ mod tests {
 
             // Further passes: no new writes, no new records.
             let (n_audit, n_writes) = (r.audit_log().len(), r.backend().tb_writes.len());
-            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
             assert_eq!((r.audit_log().len(), r.backend().tb_writes.len()), (n_audit, n_writes));
 
             // Reconnect: challenged with the stored key and authorized with 2.
@@ -1515,7 +1718,7 @@ mod tests {
             assert!(r.backend().tb_writes.iter().skip(writes_before).all(|w| w.2 != "1"));
 
             // Not retried while it stays connected (e.g. on later uevents).
-            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
             r.reconcile_all(ReconcileMode::Runtime, Instant::now()).unwrap();
             assert_eq!(r.backend().tb_writes.len(), writes_before + challenge_writes);
             assert_eq!(authorized(&r, DOCK), "0");
@@ -1603,7 +1806,7 @@ mod tests {
             let old = ThunderboltKey::from_bytes([0x5a; 32]);
             r.tb_keys.store(DOCK_UUID, &old).unwrap();
             // The device does not hold `old`, so the pass fails the challenge...
-            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
             assert_eq!(outcomes(&r).last().unwrap().1, ThunderboltOutcome::ChallengeFailed);
 
             // ...and a re-enrollment whose device write fails keeps the old key.
@@ -1635,13 +1838,222 @@ mod tests {
             assert!(r.backend().tb_writes.iter().all(|w| !w.2.contains(&hex)));
         }
 
+        // ------------------------------------------------ phase 4: control plane
+
+        fn policy_dir(tag: &str, base: &str) -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "usbguard-rs-tb-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            usbguard_sysfs::policy_fs::write_policy_atomic(&dir.join("10-base.toml"), base).unwrap();
+            dir
+        }
+
+        fn opts() -> PolicyLoadOptions {
+            PolicyLoadOptions {
+                check_permissions: true,
+                require_root_owned: false,
+            }
+        }
+
+        #[test]
+        fn thunderbolt_override_allows_then_expires() {
+            let m = mock("user", true, &[tb_dev(DOCK, DOCK_UUID, "0", false)]);
+            let mut r = rec(m, Policy::default());
+            let t0 = Instant::now();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, t0).unwrap();
+            assert_eq!(authorized(&r, DOCK), "0");
+
+            let h = hash_of(&r, DOCK);
+            r.set_thunderbolt_override(actor(), h, Action::Allow, Duration::from_secs(60), "desk".into(), t0)
+                .unwrap();
+            assert_eq!(authorized(&r, DOCK), "1");
+            assert!(r.audit_log().iter().any(|a| matches!(
+                &a.kind,
+                AuditEventKind::ThunderboltEvaluated {
+                    source: DecisionSource::TemporaryOverride { .. },
+                    outcome: ThunderboltOutcome::Authorized,
+                    ..
+                }
+            )));
+            assert!(r
+                .audit_log()
+                .iter()
+                .any(|a| matches!(&a.kind, AuditEventKind::ThunderboltOverrideSet { .. })));
+
+            let listed = r.list_thunderbolt_devices(t0 + Duration::from_secs(10)).unwrap();
+            assert_eq!(listed[0].override_action, Some((Action::Allow, 50)));
+
+            // Expiry: deauthorized again (this domain supports it).
+            assert!(r.expire_overrides_if_needed(t0 + Duration::from_secs(61)).unwrap());
+            assert_eq!(authorized(&r, DOCK), "0");
+        }
+
+        #[test]
+        fn expired_override_without_deauthorization_lasts_until_unplug() {
+            let m = mock("user", false, &[tb_dev(DOCK, DOCK_UUID, "0", false)]);
+            let mut r = rec(m, Policy::default());
+            let t0 = Instant::now();
+            let h = hash_of(&r, DOCK);
+            r.set_thunderbolt_override(actor(), h, Action::Allow, Duration::from_secs(5), String::new(), t0)
+                .unwrap();
+            assert!(r.expire_overrides_if_needed(t0 + Duration::from_secs(6)).unwrap());
+            assert_eq!(authorized(&r, DOCK), "1");
+            assert_eq!(outcomes(&r).last().unwrap().1, ThunderboltOutcome::RevokeUnsupported);
+            assert!(!r.list_thunderbolt_devices(t0).unwrap()[0].revocable);
+        }
+
+        #[test]
+        fn override_on_secure_domain_never_enrolls() {
+            let mut r = secure_rec(&[tb_dev(DOCK, DOCK_UUID, "0", true)], vec![]);
+            let h = hash_of(&r, DOCK);
+            r.set_thunderbolt_override(actor(), h, Action::Allow, Duration::from_secs(60), String::new(), Instant::now())
+                .unwrap();
+            assert_eq!(authorized(&r, DOCK), "1");
+            assert!(r.tb_keys.load(DOCK_UUID).unwrap().is_none());
+            assert!(r.backend().tb_device_keys.is_empty());
+            assert_eq!(r.backend().tb_writes.first().unwrap().1, "key", "kernel-held key cleared first");
+        }
+
+        #[test]
+        fn block_override_deauthorizes_allowed_device() {
+            let m = mock("user", true, &[tb_dev(DOCK, DOCK_UUID, "0", false)]);
+            let mut r = rec(m, policy(vec![allow("dock", DOCK_UUID, KeyMode::Required)]));
+            let t0 = Instant::now();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, t0).unwrap();
+            assert_eq!(authorized(&r, DOCK), "1");
+            let h = hash_of(&r, DOCK);
+            r.set_thunderbolt_override(actor(), h, Action::Block, Duration::from_secs(60), String::new(), t0)
+                .unwrap();
+            assert_eq!(authorized(&r, DOCK), "0");
+        }
+
+        #[test]
+        fn override_api_separation() {
+            let m = mock("user", false, &[tb_dev(DOCK, DOCK_UUID, "0", false)]);
+            let mut r = rec(m, Policy::default());
+            let now = Instant::now();
+            let h = hash_of(&r, DOCK);
+            // The USB API refuses Thunderbolt devices.
+            assert!(r
+                .set_temporary_override(actor(), h, Action::Allow, Duration::from_secs(60), String::new(), now)
+                .is_err());
+            // The Thunderbolt API refuses reject and unknown devices.
+            assert!(r
+                .set_thunderbolt_override(actor(), h, Action::Reject, Duration::from_secs(60), String::new(), now)
+                .is_err());
+            let unknown = DeviceHash::parse(&format!("sha256:{:064x}", 7)).unwrap();
+            assert!(r
+                .set_thunderbolt_override(actor(), unknown, Action::Allow, Duration::from_secs(60), String::new(), now)
+                .is_err());
+            assert!(r.backend().tb_writes.is_empty());
+        }
+
+        #[test]
+        fn allow_permanently_on_user_domain_writes_rule_and_authorizes() {
+            let dir = policy_dir("perm-user", "version = 1\n");
+            let m = mock("user", false, &[tb_dev(DOCK, DOCK_UUID, "0", false)]);
+            let mut r = rec(m, Policy::default());
+            let h = hash_of(&r, DOCK);
+            let id = r.allow_thunderbolt_permanently(actor(), h, &dir, opts(), Instant::now()).unwrap();
+            assert_eq!(id, "allow-gui-tb-d4030000");
+            assert_eq!(authorized(&r, DOCK), "1");
+            let rule = r.policy().thunderbolt.rules.first().unwrap().clone();
+            assert_eq!(rule.unique_id.as_deref(), Some(DOCK_UUID));
+            assert_eq!((rule.vendor_id, rule.device_id), (Some(0x0108), Some(0x2031)));
+            let on_disk = std::fs::read_to_string(dir.join(usbguard_sysfs::policy_fs::GUI_DROPIN_FILENAME)).unwrap();
+            assert!(on_disk.contains("[[thunderbolt_rules]]") && on_disk.contains(DOCK_UUID));
+
+            // Again: the existing rule already allows it, nothing new is written.
+            let again = r.allow_thunderbolt_permanently(actor(), h, &dir, opts(), Instant::now()).unwrap();
+            assert_eq!(again, id);
+            assert_eq!(r.policy().thunderbolt.rules.len(), 1);
+
+            // A temporary block is replaced by the permanent allow.
+            let now = Instant::now();
+            r.set_thunderbolt_override(actor(), h, Action::Block, Duration::from_secs(600), String::new(), now)
+                .unwrap();
+            // This domain cannot deauthorize, so the block cannot take the tunnel away.
+            assert!(r.list_thunderbolt_devices(now).unwrap()[0].override_action.is_some());
+            r.allow_thunderbolt_permanently(actor(), h, &dir, opts(), now).unwrap();
+            assert_eq!(authorized(&r, DOCK), "1");
+            assert!(r.list_thunderbolt_devices(now).unwrap()[0].override_action.is_none());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn allow_permanently_on_secure_domain_enrolls() {
+            let dir = policy_dir("perm-secure", "version = 1\n");
+            let mut r = secure_rec(&[tb_dev(DOCK, DOCK_UUID, "0", true)], vec![]);
+            let h = hash_of(&r, DOCK);
+            r.allow_thunderbolt_permanently(actor(), h, &dir, opts(), Instant::now()).unwrap();
+            assert_eq!(authorized(&r, DOCK), "1");
+            assert!(r.tb_keys.load(DOCK_UUID).unwrap().is_some());
+            assert_eq!(r.policy().thunderbolt.rules.first().unwrap().key, KeyMode::Required);
+
+            // Reconnect: challenge passes.
+            let raw = unplug(&mut r, DOCK);
+            replug(&mut r, raw);
+            assert_eq!(authorized(&r, DOCK), "2");
+
+            // After `forget`, the same call enrolls again without adding a rule.
+            let raw = unplug(&mut r, DOCK);
+            r.tb_keys.remove(DOCK_UUID).unwrap();
+            replug(&mut r, raw);
+            assert_eq!(authorized(&r, DOCK), "0");
+            r.allow_thunderbolt_permanently(actor(), h, &dir, opts(), Instant::now()).unwrap();
+            assert_eq!(authorized(&r, DOCK), "1");
+            assert_eq!(r.policy().thunderbolt.rules.len(), 1);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn allow_permanently_without_secure_connect_uses_key_none() {
+            let dir = policy_dir("perm-nokey", "version = 1\n");
+            let mut r = secure_rec(&[tb_dev(DOCK, DOCK_UUID, "0", false)], vec![]);
+            let h = hash_of(&r, DOCK);
+            r.allow_thunderbolt_permanently(actor(), h, &dir, opts(), Instant::now()).unwrap();
+            assert_eq!(r.policy().thunderbolt.rules.first().unwrap().key, KeyMode::None);
+            assert_eq!(authorized(&r, DOCK), "1");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn listing_covers_unenforced_domains_and_never_holds_keys() {
+            let m = mock("none", false, &[tb_dev(DOCK, DOCK_UUID, "1", false)]);
+            let r = rec(m, Policy::default());
+            let listed = r.list_thunderbolt_devices(Instant::now()).unwrap();
+            assert_eq!(listed.len(), 1);
+            assert!(listed[0].not_enforced_reason.is_some());
+            assert!(listed[0].decision.is_none());
+            let json = usbguard_core::varlink::encode_thunderbolt_devices_json(&listed);
+            assert!(json.contains("\"enforced\":false"));
+
+            let mut r = secure_rec(
+                &[tb_dev(DOCK, DOCK_UUID, "0", true)],
+                vec![allow("dock", DOCK_UUID, KeyMode::Required)],
+            );
+            r.enroll_thunderbolt(actor(), hash_of(&r, DOCK)).unwrap();
+            let listed = r.list_thunderbolt_devices(Instant::now()).unwrap();
+            assert_eq!(listed[0].key_stored, Some(true));
+            let hex = r.tb_keys.load(DOCK_UUID).unwrap().unwrap().to_hex();
+            let json = usbguard_core::varlink::encode_thunderbolt_devices_json(&listed);
+            assert!(!json.contains(&hex));
+            assert!(json.contains("\"key_stored\":true"));
+        }
+
         #[test]
         fn unreadable_device_fails_closed_and_pass_continues() {
             let mut bad = tb_dev(DOCK, "not-a-uuid", "1", false);
             bad.vendor_name = Some("x".into());
             let m = mock("user", true, &[bad, tb_dev(CHILD, CHILD_UUID, "0", false)]);
             let mut r = rec(m, Policy::default());
-            let res = r.reconcile_thunderbolt(ReconcileMode::Runtime);
+            let res = r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now());
             assert!(matches!(res, Err(SysFsError::PartialFailure(_))));
             assert_eq!(authorized(&r, DOCK), "0", "deauthorized because it cannot be identified");
             assert!(outcomes(&r).contains(&(CHILD.to_owned(), ThunderboltOutcome::Blocked)));
@@ -1667,7 +2079,7 @@ mod tests {
                 ]),
             );
             assert!(matches!(
-                r.reconcile_thunderbolt(ReconcileMode::Runtime),
+                r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()),
                 Err(SysFsError::PartialFailure(_))
             ));
             assert_eq!(authorized(&r, DOCK), "0");
@@ -1679,11 +2091,11 @@ mod tests {
         fn repeated_passes_audit_only_changes() {
             let m = mock("user", false, &[tb_dev(DOCK, DOCK_UUID, "0", false)]);
             let mut r = rec(m, policy(vec![allow("dock", DOCK_UUID, KeyMode::Required)]));
-            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
             let n = r.audit_log().len();
             // Second pass sees "already authorized": equivalent, so nothing new.
-            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
-            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
             assert_eq!(r.audit_log().len(), n);
             assert_eq!(r.backend().tb_writes.len(), 1);
         }
@@ -1692,7 +2104,7 @@ mod tests {
         fn decision_source_is_recorded() {
             let m = mock("user", false, &[tb_dev(DOCK, DOCK_UUID, "0", false)]);
             let mut r = rec(m, policy(vec![allow("dock", DOCK_UUID, KeyMode::Required)]));
-            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
             assert!(r.audit_log().iter().any(|a| matches!(
                 &a.kind,
                 AuditEventKind::ThunderboltEvaluated { source: DecisionSource::MatchedRule { rule_id }, .. }

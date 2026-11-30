@@ -352,7 +352,7 @@ fn run_desktop_linux(
                         Ok(UEventWakeup::Device(dev_ev)) => {
                             if dev_ev.subsystem == "thunderbolt" {
                                 if let Ok(mut rec_guard) = shared.lock()
-                                    && let Err(e) = rec_guard.reconcile_thunderbolt(ReconcileMode::Runtime)
+                                    && let Err(e) = rec_guard.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now())
                                 {
                                     eprintln!("warning: thunderbolt reconciliation: {e}");
                                 }
@@ -595,7 +595,7 @@ fn run_platform(
             }
             Ok(UEventWakeup::Device(ev)) => {
                 if ev.subsystem == "thunderbolt" {
-                    if let Err(err) = reconciler.reconcile_thunderbolt(ReconcileMode::Runtime) {
+                    if let Err(err) = reconciler.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()) {
                         eprintln!("warning: thunderbolt reconciliation: {err}");
                     }
                 } else if matches!(ev.action, UEventAction::Add | UEventAction::Change)

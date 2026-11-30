@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use usbguard_core::hash::DeviceHash;
 use usbguard_core::varlink::{
     MAX_VARLINK_MESSAGE_BYTES, VarlinkMethod, encode_devices_json, encode_error_response,
-    encode_ok_response, encode_rules_json, parse_request, push_json_str,
+    encode_ok_response, encode_rules_json, encode_thunderbolt_devices_json, parse_request,
+    push_json_str,
 };
 use usbguard_sysfs::{SysFsBackend, ThunderboltBackend};
 use usbguard_sysfs::peer_cred::{PeerCredentials, get_peer_credentials};
@@ -343,6 +344,74 @@ pub fn dispatch_varlink<B: SysFsBackend + ThunderboltBackend>(
                     encode_ok_response(&out)
                 }
                 Err(e) => encode_error_response("org.usbguardrs.PolicyError", &e),
+            }
+        }
+        VarlinkMethod::ListThunderboltDevices => {
+            if !acl.can_read(creds) {
+                return encode_error_response("org.usbguardrs.PermissionDenied", "read access denied");
+            }
+            match reconciler.list_thunderbolt_devices(now) {
+                Ok(devices) => encode_ok_response(&encode_thunderbolt_devices_json(&devices)),
+                Err(e) => encode_error_response("org.usbguardrs.SysFsError", &e.to_string()),
+            }
+        }
+        VarlinkMethod::SetThunderboltOverride {
+            hash,
+            action,
+            ttl_secs,
+            reason,
+        } => {
+            if !acl.can_modify(creds) {
+                return encode_error_response(
+                    "org.usbguardrs.PermissionDenied",
+                    "modify access denied",
+                );
+            }
+            let parsed_hash = match DeviceHash::parse(hash) {
+                Ok(h) => h,
+                Err(e) => {
+                    return encode_error_response("org.varlink.service.InvalidParameter", &e.to_string());
+                }
+            };
+            match reconciler.set_thunderbolt_override(
+                creds.identity,
+                parsed_hash,
+                *action,
+                Duration::from_secs(*ttl_secs),
+                reason.clone(),
+                now,
+            ) {
+                Ok(()) => encode_ok_response("{\"applied\":true}"),
+                Err(e) => encode_error_response("org.usbguardrs.ThunderboltError", &e),
+            }
+        }
+        VarlinkMethod::AllowThunderboltPermanently { hash } => {
+            if !acl.can_modify(creds) {
+                return encode_error_response(
+                    "org.usbguardrs.PermissionDenied",
+                    "modify access denied",
+                );
+            }
+            let parsed_hash = match DeviceHash::parse(hash) {
+                Ok(h) => h,
+                Err(e) => {
+                    return encode_error_response("org.varlink.service.InvalidParameter", &e.to_string());
+                }
+            };
+            match reconciler.allow_thunderbolt_permanently(
+                creds.identity,
+                parsed_hash,
+                policy_path,
+                load_opts,
+                now,
+            ) {
+                Ok(rule_id) => {
+                    let mut out = String::from("{\"rule_id\":");
+                    push_json_str(&mut out, &rule_id);
+                    out.push('}');
+                    encode_ok_response(&out)
+                }
+                Err(e) => encode_error_response("org.usbguardrs.ThunderboltError", &e),
             }
         }
     }
@@ -700,5 +769,45 @@ mod tests {
             "GetAuditLog response ({} bytes) exceeded 64 KiB Varlink frame limit",
             resp.len()
         );
+    }
+
+    #[test]
+    fn thunderbolt_methods_enforce_read_and_modify_acl() {
+        use usbguard_core::audit::PeerIdentity;
+        use usbguard_core::policy::{Action, Policy};
+        use usbguard_sysfs::mock::MockSysFs;
+        use usbguard_sysfs::peer_cred::PeerCredentials;
+
+        let actor = PeerIdentity { uid: 0, gid: 0, pid: 1 };
+        let mut reconciler = Reconciler::new(MockSysFs::new(), Policy::default(), actor, false);
+        let acl = VarlinkAcl {
+            read_uids: vec![1000],
+            ..VarlinkAcl::default()
+        };
+        let reader = PeerCredentials {
+            identity: PeerIdentity { uid: 1000, gid: 1000, pid: 2 },
+            supplementary_gids: vec![],
+        };
+        let now = Instant::now();
+        let path = Path::new("/nonexistent");
+        let opts = PolicyLoadOptions::default();
+
+        let list = dispatch_varlink(&VarlinkMethod::ListThunderboltDevices, &reader, &mut reconciler, &acl, path, opts, now);
+        assert!(String::from_utf8_lossy(&list).contains("\"devices\":[]"));
+
+        for m in [
+            VarlinkMethod::SetThunderboltOverride {
+                hash: format!("sha256:{:064x}", 1),
+                action: Action::Allow,
+                ttl_secs: 60,
+                reason: String::new(),
+            },
+            VarlinkMethod::AllowThunderboltPermanently {
+                hash: format!("sha256:{:064x}", 1),
+            },
+        ] {
+            let resp = dispatch_varlink(&m, &reader, &mut reconciler, &acl, path, opts, now);
+            assert!(String::from_utf8_lossy(&resp).contains("PermissionDenied"), "{m:?}");
+        }
     }
 }

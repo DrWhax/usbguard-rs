@@ -23,6 +23,7 @@ use usbguard_core::config::{
     render_policy_toml, render_rules_fragment_toml,
 };
 use usbguard_core::policy::{Policy, PolicyRule};
+use usbguard_core::thunderbolt::ThunderboltRule;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -304,7 +305,45 @@ pub const GUI_DROPIN_FILENAME: &str = "90-gui-allowed.toml";
 pub fn append_permanent_rule(
     policy_path: &Path,
     opts: PolicyLoadOptions,
-    mut rule: PolicyRule,
+    rule: PolicyRule,
+) -> Result<(Policy, String), PolicyFsError> {
+    append_rule(policy_path, opts, PermanentRule::Usb(rule))
+}
+
+/// Same as [`append_permanent_rule`], for a `[[thunderbolt_rules]]` entry.
+pub fn append_permanent_thunderbolt_rule(
+    policy_path: &Path,
+    opts: PolicyLoadOptions,
+    rule: ThunderboltRule,
+) -> Result<(Policy, String), PolicyFsError> {
+    append_rule(policy_path, opts, PermanentRule::Thunderbolt(rule))
+}
+
+enum PermanentRule {
+    Usb(PolicyRule),
+    Thunderbolt(ThunderboltRule),
+}
+
+impl PermanentRule {
+    fn id_mut(&mut self) -> &mut String {
+        match self {
+            Self::Usb(r) => &mut r.id,
+            Self::Thunderbolt(r) => &mut r.id,
+        }
+    }
+
+    fn push_into(self, policy: &mut Policy) {
+        match self {
+            Self::Usb(r) => policy.rules.push(r),
+            Self::Thunderbolt(r) => policy.thunderbolt.rules.push(r),
+        }
+    }
+}
+
+fn append_rule(
+    policy_path: &Path,
+    opts: PolicyLoadOptions,
+    mut rule: PermanentRule,
 ) -> Result<(Policy, String), PolicyFsError> {
     let meta = fs::symlink_metadata(policy_path).map_err(|source| PolicyFsError::Io {
         path: policy_path.to_path_buf(),
@@ -318,13 +357,17 @@ pub fn append_permanent_rule(
     }
 
     let existing_merged = load_policy_path(policy_path, opts)?;
-    let base_id = rule.id.clone();
+    let base_id = rule.id_mut().clone();
     let mut suffix = 1u32;
-    while existing_merged.rules.iter().any(|r| r.id == rule.id) {
-        rule.id = format!("{base_id}-{suffix}");
+    let taken = |id: &str| {
+        existing_merged.rules.iter().any(|r| r.id == id)
+            || existing_merged.thunderbolt.rules.iter().any(|r| r.id == id)
+    };
+    while taken(rule.id_mut()) {
+        *rule.id_mut() = format!("{base_id}-{suffix}");
         suffix = suffix.saturating_add(1);
     }
-    let assigned_id = rule.id.clone();
+    let assigned_id = rule.id_mut().clone();
 
     if meta.is_dir() {
         let dropin_path = policy_path.join(GUI_DROPIN_FILENAME);
@@ -334,14 +377,14 @@ pub fn append_permanent_rule(
         } else {
             Policy::default()
         };
-        dropin.rules.push(rule);
+        rule.push_into(&mut dropin);
         let rendered = render_rules_fragment_toml(&dropin.rules, &dropin.thunderbolt.rules);
         write_policy_atomic(&dropin_path, &rendered)?;
         let reloaded = load_policy_dir(policy_path, opts)?;
         Ok((reloaded, assigned_id))
     } else {
         let mut updated = existing_merged;
-        updated.rules.push(rule);
+        rule.push_into(&mut updated);
         let rendered = render_policy_toml(&updated);
         write_policy_atomic(policy_path, &rendered)?;
         let reloaded = load_policy_file(policy_path, opts)?;
@@ -516,6 +559,38 @@ mod tests {
         assert_eq!(id3, "allow-gui-single");
         assert_eq!(pol3.rules.len(), 1);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn appends_permanent_thunderbolt_rule_with_unique_id_across_kinds() {
+        use usbguard_core::policy::Action;
+        use usbguard_core::thunderbolt::KeyMode;
+
+        let opts = PolicyLoadOptions {
+            check_permissions: true,
+            require_root_owned: false,
+        };
+        let dir = temp_dir("perm_tb_rule");
+        write_policy_atomic(
+            &dir.join("10-base.toml"),
+            "version = 1\n[[rules]]\nid = \"allow-gui-tb\"\naction = \"block\"\n",
+        )
+        .unwrap();
+        let rule = ThunderboltRule {
+            id: String::from("allow-gui-tb"),
+            action: Action::Allow,
+            unique_id: Some(String::from("d4030000-0080-7708-2297-b11c0a20b021")),
+            vendor_id: Some(0x0108),
+            device_id: None,
+            vendor_name: None,
+            device_name: None,
+            key: KeyMode::Required,
+        };
+        let (pol, id) = append_permanent_thunderbolt_rule(&dir, opts, rule).unwrap();
+        assert_eq!(id, "allow-gui-tb-1", "the USB rule already uses the base id");
+        assert_eq!(pol.thunderbolt.rules.len(), 1);
+        assert_eq!(pol.rules.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Appending a USB rule must never drop `[thunderbolt]` settings or
