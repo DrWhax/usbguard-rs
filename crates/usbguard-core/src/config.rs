@@ -16,6 +16,10 @@ use crate::policy::{
     Action, ControllerAuthorizedDefault, InterfaceAuthorizedDefault, InterfaceMatcher, Policy,
     PolicyDefaults, PolicyRule, PresentAction,
 };
+use crate::thunderbolt::{
+    BootAclMode, EnforceMode, KeyMode, ThunderboltDefaults, ThunderboltPolicy, ThunderboltRule,
+    normalize_uuid,
+};
 use crate::usb::{DeviceIdPattern, InterfacePattern};
 
 const MAX_POLICY_BYTES: usize = 1024 * 1024; // 1 MiB
@@ -49,6 +53,55 @@ enum Section {
     Root,
     Defaults,
     Rule,
+    Thunderbolt,
+    ThunderboltRule,
+}
+
+#[derive(Default)]
+struct TbRuleBuilder {
+    start_line: usize,
+    seen_keys: HashSet<String>,
+    id: Option<String>,
+    action: Option<Action>,
+    unique_id: Option<String>,
+    vendor_id: Option<u16>,
+    device_id: Option<u16>,
+    vendor_name: Option<String>,
+    device_name: Option<String>,
+    key: Option<KeyMode>,
+}
+
+impl TbRuleBuilder {
+    fn build(self) -> Result<ThunderboltRule, PolicyParseError> {
+        let id = self.id.ok_or_else(|| {
+            PolicyParseError::new(self.start_line, "thunderbolt rule missing required 'id'")
+        })?;
+        if id.trim().is_empty() {
+            return Err(PolicyParseError::new(
+                self.start_line,
+                "thunderbolt rule 'id' must not be empty",
+            ));
+        }
+        let action = self.action.ok_or_else(|| {
+            PolicyParseError::new(self.start_line, "thunderbolt rule missing required 'action'")
+        })?;
+        if self.key.is_some() && action != Action::Allow {
+            return Err(PolicyParseError::new(
+                self.start_line,
+                "'key' is only valid when action = \"allow\"",
+            ));
+        }
+        Ok(ThunderboltRule {
+            id,
+            action,
+            unique_id: self.unique_id,
+            vendor_id: self.vendor_id,
+            device_id: self.device_id,
+            vendor_name: self.vendor_name,
+            device_name: self.device_name,
+            key: self.key.unwrap_or(KeyMode::Required),
+        })
+    }
 }
 
 #[derive(Default)]
@@ -142,6 +195,11 @@ fn parse_policy_toml_inner(input: &str, allow_defaults: bool) -> Result<Policy, 
     let mut rules: Vec<PolicyRule> = Vec::new();
     let mut rule_ids: HashSet<String> = HashSet::new();
     let mut current_rule: Option<RuleBuilder> = None;
+    let mut tb_seen = false;
+    let mut tb_keys: HashSet<String> = HashSet::new();
+    let mut tb_defaults = ThunderboltDefaults::default();
+    let mut tb_rules: Vec<ThunderboltRule> = Vec::new();
+    let mut current_tb_rule: Option<TbRuleBuilder> = None;
 
     for (idx, raw_line) in input.lines().enumerate() {
         let line_no = idx.saturating_add(1);
@@ -153,6 +211,9 @@ fn parse_policy_toml_inner(input: &str, allow_defaults: bool) -> Result<Policy, 
         if stripped.starts_with('[') {
             if let Some(builder) = current_rule.take() {
                 push_rule(builder, &mut rules, &mut rule_ids)?;
+            }
+            if let Some(builder) = current_tb_rule.take() {
+                push_tb_rule(builder, &mut tb_rules, &mut rule_ids)?;
             }
             match stripped {
                 "[defaults]" => {
@@ -172,7 +233,7 @@ fn parse_policy_toml_inner(input: &str, allow_defaults: bool) -> Result<Policy, 
                     section = Section::Defaults;
                 }
                 "[[rules]]" => {
-                    if rules.len() >= MAX_RULES {
+                    if rules.len().saturating_add(tb_rules.len()) >= MAX_RULES {
                         return Err(PolicyParseError::new(
                             line_no,
                             "policy exceeds maximum rule count",
@@ -182,6 +243,35 @@ fn parse_policy_toml_inner(input: &str, allow_defaults: bool) -> Result<Policy, 
                     current_rule = Some(RuleBuilder {
                         start_line: line_no,
                         ..RuleBuilder::default()
+                    });
+                }
+                "[thunderbolt]" => {
+                    if !allow_defaults {
+                        return Err(PolicyParseError::new(
+                            line_no,
+                            "[thunderbolt] section is only allowed in the first policy file",
+                        ));
+                    }
+                    if tb_seen {
+                        return Err(PolicyParseError::new(
+                            line_no,
+                            "duplicate [thunderbolt] section",
+                        ));
+                    }
+                    tb_seen = true;
+                    section = Section::Thunderbolt;
+                }
+                "[[thunderbolt_rules]]" => {
+                    if rules.len().saturating_add(tb_rules.len()) >= MAX_RULES {
+                        return Err(PolicyParseError::new(
+                            line_no,
+                            "policy exceeds maximum rule count",
+                        ));
+                    }
+                    section = Section::ThunderboltRule;
+                    current_tb_rule = Some(TbRuleBuilder {
+                        start_line: line_no,
+                        ..TbRuleBuilder::default()
                     });
                 }
                 other => {
@@ -376,11 +466,138 @@ fn parse_policy_toml_inner(input: &str, allow_defaults: bool) -> Result<Policy, 
                     }
                 }
             }
+            Section::Thunderbolt => {
+                if !tb_keys.insert(key.to_owned()) {
+                    return Err(PolicyParseError::new(
+                        line_no,
+                        format!("duplicate key '{key}' in [thunderbolt]"),
+                    ));
+                }
+                let s = parse_toml_string(val, line_no)?;
+                match key {
+                    "enforce" => {
+                        tb_defaults.enforce = match s.as_str() {
+                            "auto" => EnforceMode::Auto,
+                            "off" => EnforceMode::Off,
+                            _ => {
+                                return Err(PolicyParseError::new(
+                                    line_no,
+                                    format!("invalid enforce '{s}' (must be 'auto' or 'off')"),
+                                ));
+                            }
+                        };
+                    }
+                    "implicit_action" => {
+                        if s != "block" {
+                            return Err(PolicyParseError::new(
+                                line_no,
+                                format!("invalid thunderbolt implicit_action '{s}' (must be 'block')"),
+                            ));
+                        }
+                    }
+                    "present_device_action" => {
+                        tb_defaults.present_device_action = match s.as_str() {
+                            "apply_policy" => PresentAction::ApplyPolicy,
+                            "keep" => PresentAction::Keep,
+                            _ => {
+                                return Err(PolicyParseError::new(
+                                    line_no,
+                                    format!(
+                                        "invalid thunderbolt present_device_action '{s}' (must be 'apply_policy' or 'keep')"
+                                    ),
+                                ));
+                            }
+                        };
+                    }
+                    "boot_acl" => {
+                        tb_defaults.boot_acl = match s.as_str() {
+                            "keep" => BootAclMode::Keep,
+                            "clear" | "sync" => {
+                                return Err(PolicyParseError::new(
+                                    line_no,
+                                    format!("boot_acl = '{s}' is not supported yet (only 'keep')"),
+                                ));
+                            }
+                            _ => {
+                                return Err(PolicyParseError::new(
+                                    line_no,
+                                    format!("invalid boot_acl '{s}'"),
+                                ));
+                            }
+                        };
+                    }
+                    other => {
+                        return Err(PolicyParseError::new(
+                            line_no,
+                            format!("unknown key '{other}' in [thunderbolt]"),
+                        ));
+                    }
+                }
+            }
+            Section::ThunderboltRule => {
+                let Some(builder) = current_tb_rule.as_mut() else {
+                    return Err(PolicyParseError::new(line_no, "internal rule state error"));
+                };
+                if !builder.seen_keys.insert(key.to_owned()) {
+                    return Err(PolicyParseError::new(
+                        line_no,
+                        format!("duplicate key '{key}' in [[thunderbolt_rules]]"),
+                    ));
+                }
+                let s = parse_toml_string(val, line_no)?;
+                match key {
+                    "id" => builder.id = Some(s),
+                    "action" => {
+                        builder.action = Some(match s.as_str() {
+                            "allow" => Action::Allow,
+                            "block" => Action::Block,
+                            _ => {
+                                return Err(PolicyParseError::new(
+                                    line_no,
+                                    format!(
+                                        "invalid thunderbolt rule action '{s}' (must be 'allow' or 'block')"
+                                    ),
+                                ));
+                            }
+                        });
+                    }
+                    "unique_id" => {
+                        builder.unique_id = Some(normalize_uuid(&s).ok_or_else(|| {
+                            PolicyParseError::new(line_no, format!("invalid unique_id '{s}'"))
+                        })?);
+                    }
+                    "vendor_id" => builder.vendor_id = Some(parse_hex_u16(&s, line_no, "vendor_id")?),
+                    "device_id" => builder.device_id = Some(parse_hex_u16(&s, line_no, "device_id")?),
+                    "vendor_name" => builder.vendor_name = Some(s),
+                    "device_name" => builder.device_name = Some(s),
+                    "key" => {
+                        builder.key = Some(match s.as_str() {
+                            "required" => KeyMode::Required,
+                            "none" => KeyMode::None,
+                            _ => {
+                                return Err(PolicyParseError::new(
+                                    line_no,
+                                    format!("invalid key '{s}' (must be 'required' or 'none')"),
+                                ));
+                            }
+                        });
+                    }
+                    other => {
+                        return Err(PolicyParseError::new(
+                            line_no,
+                            format!("unknown key '{other}' in [[thunderbolt_rules]]"),
+                        ));
+                    }
+                }
+            }
         }
     }
 
     if let Some(builder) = current_rule.take() {
         push_rule(builder, &mut rules, &mut rule_ids)?;
+    }
+    if let Some(builder) = current_tb_rule.take() {
+        push_tb_rule(builder, &mut tb_rules, &mut rule_ids)?;
     }
 
     if !version_seen {
@@ -390,14 +607,41 @@ fn parse_policy_toml_inner(input: &str, allow_defaults: bool) -> Result<Policy, 
         ));
     }
 
-    Ok(Policy { defaults, rules })
+    Ok(Policy {
+        defaults,
+        rules,
+        thunderbolt: ThunderboltPolicy {
+            defaults: tb_defaults,
+            rules: tb_rules,
+        },
+    })
 }
 
 /// Merges multiple policy fragments (e.g. `policy.toml` + `policy.d/*.toml`).
 /// Rejects duplicate rule IDs across files.
 pub fn merge_policies(mut base: Policy, fragments: Vec<Policy>) -> Result<Policy, PolicyParseError> {
-    let mut ids: HashSet<String> = base.rules.iter().map(|r| r.id.clone()).collect();
+    let mut ids: HashSet<String> = base
+        .rules
+        .iter()
+        .map(|r| r.id.clone())
+        .chain(base.thunderbolt.rules.iter().map(|r| r.id.clone()))
+        .collect();
     for frag in fragments {
+        for rule in frag.thunderbolt.rules {
+            if !ids.insert(rule.id.clone()) {
+                return Err(PolicyParseError::new(
+                    1,
+                    format!("duplicate rule id '{}' across policy files", rule.id),
+                ));
+            }
+            if base.rules.len().saturating_add(base.thunderbolt.rules.len()) >= MAX_RULES {
+                return Err(PolicyParseError::new(
+                    1,
+                    "merged policy exceeds maximum rule count",
+                ));
+            }
+            base.thunderbolt.rules.push(rule);
+        }
         for rule in frag.rules {
             if !ids.insert(rule.id.clone()) {
                 return Err(PolicyParseError::new(
@@ -405,7 +649,7 @@ pub fn merge_policies(mut base: Policy, fragments: Vec<Policy>) -> Result<Policy
                     format!("duplicate rule id '{}' across policy files", rule.id),
                 ));
             }
-            if base.rules.len() >= MAX_RULES {
+            if base.rules.len().saturating_add(base.thunderbolt.rules.len()) >= MAX_RULES {
                 return Err(PolicyParseError::new(
                     1,
                     "merged policy exceeds maximum rule count",
@@ -446,23 +690,89 @@ pub fn render_policy_toml(policy: &Policy) -> String {
     out.push_str(&format!("present_device_action = \"{present_dev}\"\n"));
     out.push_str(&format!("present_controller_action = \"{present_ctrl}\"\n"));
 
+    render_thunderbolt_defaults_toml(&mut out, &policy.thunderbolt.defaults);
+
     for rule in &policy.rules {
         render_rule_toml(&mut out, rule);
+    }
+    for rule in &policy.thunderbolt.rules {
+        render_tb_rule_toml(&mut out, rule);
     }
 
     out
 }
 
-/// Renders a rule-only strict v1 TOML drop-in fragment (no `[defaults]` section).
+/// Renders a rule-only strict v1 TOML drop-in fragment (no `[defaults]` or
+/// `[thunderbolt]` section).
 #[must_use]
-pub fn render_rules_fragment_toml(rules: &[PolicyRule]) -> String {
+pub fn render_rules_fragment_toml(rules: &[PolicyRule], tb_rules: &[ThunderboltRule]) -> String {
     let mut out = String::with_capacity(256);
     out.push_str("# Managed drop-in rules by usbguard-rs (strict policy schema v1)\n");
     out.push_str("version = 1\n");
     for rule in rules {
         render_rule_toml(&mut out, rule);
     }
+    for rule in tb_rules {
+        render_tb_rule_toml(&mut out, rule);
+    }
     out
+}
+
+fn render_thunderbolt_defaults_toml(out: &mut String, d: &ThunderboltDefaults) {
+    let enforce = match d.enforce {
+        EnforceMode::Auto => "auto",
+        EnforceMode::Off => "off",
+    };
+    let present = match d.present_device_action {
+        PresentAction::Keep => "keep",
+        // The parser accepts only apply_policy / keep.
+        PresentAction::ApplyPolicy | PresentAction::Block | PresentAction::Reject => "apply_policy",
+    };
+    let boot_acl = match d.boot_acl {
+        BootAclMode::Keep => "keep",
+    };
+    out.push_str("\n[thunderbolt]\n");
+    out.push_str(&format!("enforce = \"{enforce}\"\n"));
+    out.push_str("implicit_action = \"block\"\n");
+    out.push_str(&format!("present_device_action = \"{present}\"\n"));
+    out.push_str(&format!("boot_acl = \"{boot_acl}\"\n"));
+}
+
+fn render_tb_rule_toml(out: &mut String, rule: &ThunderboltRule) {
+    out.push_str("\n[[thunderbolt_rules]]\n");
+    out.push_str("id = ");
+    push_toml_escaped(out, &rule.id);
+    out.push('\n');
+    let act = if rule.action == Action::Allow { "allow" } else { "block" };
+    out.push_str(&format!("action = \"{act}\"\n"));
+    if let Some(ref u) = rule.unique_id {
+        out.push_str("unique_id = ");
+        push_toml_escaped(out, u);
+        out.push('\n');
+    }
+    if let Some(v) = rule.vendor_id {
+        out.push_str(&format!("vendor_id = \"{v:04x}\"\n"));
+    }
+    if let Some(d) = rule.device_id {
+        out.push_str(&format!("device_id = \"{d:04x}\"\n"));
+    }
+    if let Some(ref n) = rule.vendor_name {
+        out.push_str("vendor_name = ");
+        push_toml_escaped(out, n);
+        out.push('\n');
+    }
+    if let Some(ref n) = rule.device_name {
+        out.push_str("device_name = ");
+        push_toml_escaped(out, n);
+        out.push('\n');
+    }
+    if rule.action == Action::Allow {
+        let key = match rule.key {
+            KeyMode::Required => "required",
+            KeyMode::None => "none",
+        };
+        out.push_str(&format!("key = \"{key}\"\n"));
+    }
 }
 
 fn render_rule_toml(out: &mut String, rule: &PolicyRule) {
@@ -579,6 +889,23 @@ fn push_toml_escaped(out: &mut String, s: &str) {
 fn push_rule(
     builder: RuleBuilder,
     rules: &mut Vec<PolicyRule>,
+    rule_ids: &mut HashSet<String>,
+) -> Result<(), PolicyParseError> {
+    let start_line = builder.start_line;
+    let rule = builder.build()?;
+    if !rule_ids.insert(rule.id.clone()) {
+        return Err(PolicyParseError::new(
+            start_line,
+            format!("duplicate rule id '{}'", rule.id),
+        ));
+    }
+    rules.push(rule);
+    Ok(())
+}
+
+fn push_tb_rule(
+    builder: TbRuleBuilder,
+    rules: &mut Vec<ThunderboltRule>,
     rule_ids: &mut HashSet<String>,
 ) -> Result<(), PolicyParseError> {
     let start_line = builder.start_line;
@@ -887,10 +1214,110 @@ mod tests {
                 interfaces: None,
                 allow_interfaces: None,
             }],
+            thunderbolt: ThunderboltPolicy::default(),
         };
         let rendered = render_policy_toml(&policy);
         let reparsed = parse_policy_toml(&rendered).unwrap();
         assert_eq!(reparsed.rules.first().unwrap().name.as_deref(), Some("Dev\x01Name\x1fEnd"));
         assert_eq!(reparsed.rules.first().unwrap().serial.as_deref(), Some("SN\x07"));
+    }
+
+    const TB_POLICY: &str = r#"version = 1
+
+[thunderbolt]
+enforce = "auto"
+implicit_action = "block"
+present_device_action = "keep"
+boot_acl = "keep"
+
+[[rules]]
+id = "usb-1"
+action = "block"
+
+[[thunderbolt_rules]]
+id = "allow-desk-dock"
+action = "allow"
+unique_id = "D4030000-0080-7708-2297-B11C0A20B021"
+vendor_id = "0108"
+device_id = "2031"
+device_name = "TB4 \"Dock\""
+key = "none"
+
+[[thunderbolt_rules]]
+id = "block-rest"
+action = "block"
+"#;
+
+    #[test]
+    fn parses_and_roundtrips_thunderbolt_sections() {
+        let p = parse_policy_toml(TB_POLICY).unwrap();
+        assert_eq!(p.rules.len(), 1);
+        assert_eq!(p.thunderbolt.defaults.present_device_action, PresentAction::Keep);
+        assert_eq!(p.thunderbolt.rules.len(), 2);
+        let dock = p.thunderbolt.rules.first().unwrap();
+        assert_eq!(dock.unique_id.as_deref(), Some("d4030000-0080-7708-2297-b11c0a20b021"));
+        assert_eq!(dock.vendor_id, Some(0x0108));
+        assert_eq!(dock.device_name.as_deref(), Some("TB4 \"Dock\""));
+        assert_eq!(dock.key, KeyMode::None);
+        assert_eq!(p.thunderbolt.rules.get(1).unwrap().key, KeyMode::Required);
+
+        let rendered = render_policy_toml(&p);
+        assert_eq!(parse_policy_toml(&rendered).unwrap(), p);
+
+        let frag = render_rules_fragment_toml(&p.rules, &p.thunderbolt.rules);
+        let reparsed = parse_policy_toml_fragment(&frag).unwrap();
+        assert_eq!(reparsed.thunderbolt.rules, p.thunderbolt.rules);
+        assert_eq!(reparsed.rules, p.rules);
+    }
+
+    #[test]
+    fn default_policy_renders_thunderbolt_defaults_that_roundtrip() {
+        let rendered = render_policy_toml(&Policy::default());
+        assert!(rendered.contains("[thunderbolt]"));
+        assert_eq!(parse_policy_toml(&rendered).unwrap(), Policy::default());
+    }
+
+    #[test]
+    fn rejects_bad_thunderbolt_input() {
+        let cases = [
+            // [thunderbolt] only in the first file / once.
+            "version = 1\n[thunderbolt]\n[thunderbolt]\n",
+            "version = 1\n[thunderbolt]\nimplicit_action = \"allow\"\n",
+            "version = 1\n[thunderbolt]\npresent_device_action = \"reject\"\n",
+            "version = 1\n[thunderbolt]\nboot_acl = \"clear\"\n",
+            "version = 1\n[thunderbolt]\nenforce = \"maybe\"\n",
+            "version = 1\n[thunderbolt]\nfoo = \"bar\"\n",
+            // Rules.
+            "version = 1\n[[thunderbolt_rules]]\nid = \"a\"\naction = \"reject\"\n",
+            "version = 1\n[[thunderbolt_rules]]\nid = \"a\"\naction = \"block\"\nkey = \"none\"\n",
+            "version = 1\n[[thunderbolt_rules]]\nid = \"a\"\naction = \"allow\"\nunique_id = \"../../x\"\n",
+            "version = 1\n[[thunderbolt_rules]]\nid = \"a\"\naction = \"allow\"\nkey = \"enroll\"\n",
+            "version = 1\n[[thunderbolt_rules]]\nid = \"a\"\naction = \"allow\"\nserial = \"x\"\n",
+            "version = 1\n[[thunderbolt_rules]]\naction = \"allow\"\n",
+            "version = 1\n[[thunderbolt_rules]]\nid = \"a\"\naction = \"allow\"\naction = \"block\"\n",
+            // Rule IDs are unique across [[rules]] and [[thunderbolt_rules]].
+            "version = 1\n[[rules]]\nid = \"a\"\naction = \"block\"\n[[thunderbolt_rules]]\nid = \"a\"\naction = \"block\"\n",
+        ];
+        for c in cases {
+            assert!(parse_policy_toml(c).is_err(), "accepted: {c}");
+        }
+        assert!(parse_policy_toml_fragment("version = 1\n[thunderbolt]\nenforce = \"off\"\n").is_err());
+    }
+
+    #[test]
+    fn merge_rejects_duplicate_ids_across_files_and_kinds() {
+        let base = parse_policy_toml("version = 1\n[[rules]]\nid = \"a\"\naction = \"block\"\n").unwrap();
+        let frag = parse_policy_toml_fragment(
+            "version = 1\n[[thunderbolt_rules]]\nid = \"a\"\naction = \"block\"\n",
+        )
+        .unwrap();
+        assert!(merge_policies(base.clone(), vec![frag]).is_err());
+
+        let frag = parse_policy_toml_fragment(
+            "version = 1\n[[thunderbolt_rules]]\nid = \"b\"\naction = \"block\"\n",
+        )
+        .unwrap();
+        let merged = merge_policies(base, vec![frag]).unwrap();
+        assert_eq!(merged.thunderbolt.rules.len(), 1);
     }
 }

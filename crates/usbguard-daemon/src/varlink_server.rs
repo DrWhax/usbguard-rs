@@ -18,7 +18,7 @@ use usbguard_core::varlink::{
     MAX_VARLINK_MESSAGE_BYTES, VarlinkMethod, encode_devices_json, encode_error_response,
     encode_ok_response, encode_rules_json, parse_request, push_json_str,
 };
-use usbguard_sysfs::SysFsBackend;
+use usbguard_sysfs::{SysFsBackend, ThunderboltBackend};
 use usbguard_sysfs::peer_cred::{PeerCredentials, get_peer_credentials};
 use usbguard_sysfs::policy_fs::{PolicyLoadOptions, load_policy_path};
 
@@ -143,7 +143,7 @@ pub fn bind_varlink_socket(path: &Path) -> Result<UnixListener, std::io::Error> 
 }
 
 /// Handles a single framed Varlink request on `stream` and writes the NUL-terminated response.
-pub fn handle_varlink_stream<B: SysFsBackend>(
+pub fn handle_varlink_stream<B: SysFsBackend + ThunderboltBackend>(
     stream: &mut UnixStream,
     reconciler: &mut Reconciler<B>,
     acl: &VarlinkAcl,
@@ -205,7 +205,7 @@ pub fn handle_varlink_stream<B: SysFsBackend>(
 
 /// Pure dispatch of a parsed `VarlinkMethod` against `Reconciler`, enforcing `VarlinkAcl`.
 #[must_use]
-pub fn dispatch_varlink<B: SysFsBackend>(
+pub fn dispatch_varlink<B: SysFsBackend + ThunderboltBackend>(
     method: &VarlinkMethod,
     creds: &PeerCredentials,
     reconciler: &mut Reconciler<B>,
@@ -397,7 +397,7 @@ fn read_nul_framed_until(stream: &mut UnixStream, deadline: Instant) -> Result<V
 /// 64 KiB frame cap, global cap of 64 concurrent connections, and per-UID cap of 8
 /// connections (root exempt) so no user can stall USB reconciliation or starve root.
 #[cfg(feature = "desktop")]
-pub async fn run_async_varlink<B: SysFsBackend + Send + 'static>(
+pub async fn run_async_varlink<B: SysFsBackend + ThunderboltBackend + Send + 'static>(
     socket_path: &Path,
     reconciler: std::sync::Arc<std::sync::Mutex<Reconciler<B>>>,
     acl: VarlinkAcl,

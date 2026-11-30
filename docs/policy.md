@@ -20,9 +20,9 @@ Every policy file and policy directory must follow these rules:
 You can pass a directory to `--policy`.
 The daemon loads all `.toml` files in that directory in ASCII lexical order.
 
-- Only the first file may contain a `[defaults]` section.
+- Only the first file may contain a `[defaults]` or `[thunderbolt]` section.
 - All files must have `version = 1`.
-- Rule `id` values must be unique across all merged files.
+- Rule `id` values must be unique across all merged files, and across `[[rules]]` and `[[thunderbolt_rules]]`.
 
 ## Top-Level Structure
 
@@ -124,6 +124,59 @@ When the device matches:
 1. The daemon writes `1` to `<device>/authorized`.
 2. The daemon writes `1` to each matching interface `<device>:<cfg>.<iface>/authorized`.
 3. The daemon writes `0` to every non-matching interface `<device>:<cfg>.<iface>/authorized`.
+
+## Thunderbolt and USB4 Devices
+
+The `[thunderbolt]` section and the `[[thunderbolt_rules]]` array decide which Thunderbolt and USB4 devices get PCIe tunnels.
+USB devices behind a dock are separate: `[[rules]]` decides those.
+
+The daemon enforces Thunderbolt policy only on domains whose firmware security level is `user` or `secure`.
+At level `none`, the firmware gives every device PCIe access and the daemon cannot change that.
+Run `usbguard-cli thunderbolt list` to see each domain's level.
+The daemon also does not enforce Thunderbolt policy while `boltd` is running, because both would write the same attributes.
+Run `systemctl mask --now bolt.service`.
+
+### The `[thunderbolt]` Section
+
+| Key | Allowed Values | Default | Meaning |
+| --- | --- | --- | --- |
+| `enforce` | `"auto"`, `"off"` | `"auto"` | `"auto"` enforces on every domain at security level `user` or `secure`. `"off"` never writes to Thunderbolt devices. |
+| `implicit_action` | `"block"` | `"block"` | Action for devices that match no rule. |
+| `present_device_action` | `"apply_policy"`, `"keep"` | `"apply_policy"` | Action at startup for devices that are already authorized. `"keep"` leaves them authorized until the next policy change or reconnect. |
+| `boot_acl` | `"keep"` | `"keep"` | The daemon never writes the firmware boot ACL. `usbguard-cli validate` warns when it is not empty. `"clear"` and `"sync"` are planned. |
+
+### The `[[thunderbolt_rules]]` Array
+
+Rules are checked from top to bottom. The first matching rule sets the action.
+Every key that a rule sets must match the device.
+
+| Key | Format | Description |
+| --- | --- | --- |
+| `id` | String | Required. Unique non-empty rule name. |
+| `action` | `"allow"`, `"block"` | Required. There is no `reject`: Thunderbolt devices cannot be removed through sysfs. |
+| `unique_id` | UUID | Matches the device's `unique_id` (case-insensitive). The device reports this value itself, so a device can copy it. |
+| `vendor_id`, `device_id` | 4 hex digits | Match the Thunderbolt vendor and device IDs. A device that does not report an ID never matches a rule that sets it. |
+| `vendor_name`, `device_name` | String | Exact match. |
+| `key` | `"required"`, `"none"` | `allow` rules only. Applies on `secure` domains. `"required"` (default) authorizes only after the device passes a key challenge. Key enrollment is not implemented yet, so a `"required"` device on a `secure` domain stays blocked. `"none"` authorizes without a key. |
+
+`usbguard-cli validate` warns about an `allow` rule without `unique_id`, and about `key = "none"`.
+
+```toml
+[thunderbolt]
+present_device_action = "apply_policy"
+
+[[thunderbolt_rules]]
+id = "allow-desk-dock"
+action = "allow"
+unique_id = "d4030000-0080-7708-2297-b11c0a20b021"
+vendor_id = "0108"
+device_id = "2031"
+```
+
+### Revoking Access
+
+Blocking a device that is already authorized works only when the domain reports `deauthorization = 1` (usually USB4 systems with the kernel connection manager).
+Otherwise the device keeps its PCIe tunnels until it is unplugged, and the audit log records `revoke_unsupported`.
 
 ## Complete Example
 

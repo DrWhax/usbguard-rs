@@ -31,3 +31,19 @@ interfaces = { mode = "subset", patterns = ["01:01:00", "01:02:00"] }
 id = "reject-mass-storage"
 action = "reject"
 interfaces = { mode = "contains_any", patterns = ["08:*:*"] }
+
+# Thunderbolt / USB4: which devices get PCIe tunnels. Enforced only on domains whose
+# firmware security level is "user" or "secure" (see `usbguard-cli thunderbolt list`).
+# [thunderbolt]
+# enforce = "auto"                             # "auto" | "off"
+# implicit_action = "block"                    # "block" only
+# present_device_action = "apply_policy"       # "apply_policy" | "keep"
+# boot_acl = "keep"                            # "keep" only (for now)
+#
+# [[thunderbolt_rules]]
+# id = "allow-desk-dock"
+# action = "allow"                             # "allow" | "block"
+# unique_id = "d4030000-0080-7708-2297-b11c0a20b021"
+# vendor_id = "0108"
+# device_id = "2031"
+# key = "required"                             # secure domains: "required" | "none"

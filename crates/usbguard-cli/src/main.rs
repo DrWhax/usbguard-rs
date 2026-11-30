@@ -182,6 +182,7 @@ fn cmd_generate_policy(args: &[String]) -> ExitCode {
     let policy = Policy {
         defaults: PolicyDefaults::default(),
         rules,
+        ..Policy::default()
     };
     let rendered = render_policy_toml(&policy);
     if let Some(out_path) = output_file {
@@ -329,8 +330,9 @@ fn cmd_validate(args: &[String]) -> ExitCode {
     match load_policy_path(Path::new(path), opts) {
         Ok(policy) => {
             println!(
-                "valid policy: {} rule(s), implicit_action={:?}, interface_default={:?}",
+                "valid policy: {} rule(s), {} thunderbolt rule(s), implicit_action={:?}, interface_default={:?}",
                 policy.rules.len(),
+                policy.thunderbolt.rules.len(),
                 policy.defaults.implicit_action,
                 policy.defaults.interface_authorized_default
             );

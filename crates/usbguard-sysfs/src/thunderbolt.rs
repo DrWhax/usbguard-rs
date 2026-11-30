@@ -64,6 +64,26 @@ impl LinuxSysFs {
         }
     }
 
+    /// Resolves `sysfs_path` and checks that it is a Thunderbolt device that is not
+    /// a host router, before anything is written to it.
+    fn thunderbolt_device_dir(&self, sysfs_path: &str) -> Result<PathBuf, SysFsError> {
+        let dir = self.resolve_device_dir(sysfs_path)?;
+        let uevent_txt = Self::read_attr_string(&dir, "uevent", false)?;
+        let attrs = parse_sysfs_uevent_file(&uevent_txt).unwrap_or_default();
+        if attrs.get("DEVTYPE").map(String::as_str) != Some(DEVTYPE_DEVICE) {
+            return Err(SysFsError::InvalidDevice(format!(
+                "{sysfs_path}: not a {DEVTYPE_DEVICE}"
+            )));
+        }
+        let name = Self::file_name(&dir, sysfs_path)?;
+        match parse_device_name(&name) {
+            Some((_, route)) if route != 0 => Ok(dir),
+            _ => Err(SysFsError::InvalidDevice(format!(
+                "{sysfs_path}: not a Thunderbolt device (host router or bad name)"
+            ))),
+        }
+    }
+
     fn file_name(dir: &Path, sysfs_path: &str) -> Result<String, SysFsError> {
         dir.file_name()
             .and_then(|n| n.to_str())
@@ -134,6 +154,22 @@ impl ThunderboltBackend for LinuxSysFs {
             sysfs_path: sysfs_path.to_owned(),
         };
         ThunderboltDevice::from_raw(raw).map_err(|e| SysFsError::InvalidDevice(format!("{sysfs_path}: {e}")))
+    }
+
+    fn authorize_thunderbolt(&mut self, sysfs_path: &str, clear_key: bool) -> Result<(), SysFsError> {
+        let dir = self.thunderbolt_device_dir(sysfs_path)?;
+        if clear_key && fs::symlink_metadata(dir.join("key")).is_ok() {
+            Self::write_attr(&dir, "key", "\n")?;
+        }
+        Self::write_attr(&dir, "authorized", "1")
+    }
+
+    fn deauthorize_thunderbolt(&mut self, sysfs_path: &str) -> Result<(), SysFsError> {
+        let dir = self.thunderbolt_device_dir(sysfs_path)?;
+        if Self::read_attr_string(&dir, "authorized", false)?.trim() == "0" {
+            return Ok(());
+        }
+        Self::write_attr(&dir, "authorized", "0")
     }
 }
 
@@ -333,6 +369,50 @@ mod tests {
             .is_err());
         // Traversal.
         assert!(fs_.read_thunderbolt_device("/devices/../../etc").is_err());
+    }
+
+    #[test]
+    fn writes_only_to_real_devices() {
+        let t = TempDir::new("write");
+        fake_sysfs(&t.0, "secure", false);
+        let mut fs_ = LinuxSysFs::new(&t.0);
+        let base = "/devices/pci0000:00/0000:00:0d.2/domain0/0-0";
+        let dev = t.0.join("devices/pci0000:00/0000:00:0d.2/domain0/0-0/0-1");
+        let child = dev.join("0-301");
+
+        // Regular files are not truncated like sysfs attributes, so check the
+        // written prefix only.
+        let read = |p: &Path| fs::read_to_string(p).unwrap();
+
+        fs_.authorize_thunderbolt(&format!("{base}/0-1"), true).unwrap();
+        assert!(read(&dev.join("authorized")).starts_with('1'));
+        assert!(!dev.join("key").exists(), "no key attribute: nothing written");
+
+        fs::write(child.join("authorized"), "0\n").unwrap();
+        fs::write(child.join("key"), "").unwrap();
+        fs_.authorize_thunderbolt(&format!("{base}/0-1/0-301"), true).unwrap();
+        assert_eq!(read(&child.join("key")), "\n");
+        assert!(read(&child.join("authorized")).starts_with('1'));
+
+        fs_.deauthorize_thunderbolt(&format!("{base}/0-1")).unwrap();
+        assert!(read(&dev.join("authorized")).starts_with('0'));
+        // Already 0: nothing is written. A read-only file makes any write fail
+        // (unless the tests run as root).
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dev.join("authorized"), fs::Permissions::from_mode(0o444)).unwrap();
+            fs_.deauthorize_thunderbolt(&format!("{base}/0-1")).unwrap();
+            fs::set_permissions(dev.join("authorized"), fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        // Host router, XDomain, domain and traversal are refused.
+        let host = t.0.join("devices/pci0000:00/0000:00:0d.2/domain0/0-0");
+        assert!(fs_.authorize_thunderbolt(base, false).is_err());
+        assert!(fs_.deauthorize_thunderbolt(base).is_err());
+        assert_eq!(read(&host.join("authorized")), "1\n");
+        assert!(fs_.authorize_thunderbolt(&format!("{base}/0-3"), false).is_err());
+        assert!(fs_.deauthorize_thunderbolt("/devices/pci0000:00/0000:00:0d.2/domain0").is_err());
+        assert!(fs_.authorize_thunderbolt("/devices/../x", false).is_err());
     }
 
     #[test]

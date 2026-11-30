@@ -7,7 +7,9 @@
 
 use std::fmt;
 
+use crate::decision::DecisionSource;
 use crate::hash::{DeviceHash, compute_thunderbolt_hash};
+use crate::policy::{Action, PresentAction};
 
 /// Upper bound for `vendor_name` / `device_name` in bytes.
 pub const MAX_TB_NAME_BYTES: usize = 256;
@@ -502,6 +504,175 @@ pub fn host_warnings(domains: &[ThunderboltDomain], bolt: &BoltStatus) -> Vec<Th
     out
 }
 
+/// `[thunderbolt] enforce`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnforceMode {
+    /// Enforce on every domain at security level `user` or `secure`.
+    Auto,
+    /// Never touch Thunderbolt devices.
+    Off,
+}
+
+/// `[thunderbolt] boot_acl`. Only `keep` is implemented so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootAclMode {
+    /// Never write the firmware boot ACL.
+    Keep,
+}
+
+/// `[thunderbolt]` section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThunderboltDefaults {
+    pub enforce: EnforceMode,
+    /// `ApplyPolicy` or `Keep` only (Thunderbolt devices cannot be removed).
+    pub present_device_action: PresentAction,
+    pub boot_acl: BootAclMode,
+}
+
+impl Default for ThunderboltDefaults {
+    fn default() -> Self {
+        Self {
+            enforce: EnforceMode::Auto,
+            present_device_action: PresentAction::ApplyPolicy,
+            boot_acl: BootAclMode::Keep,
+        }
+    }
+}
+
+/// How an `allow` rule authorizes on a `secure` domain. Ignored on `user` domains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyMode {
+    /// Authorize only with a stored key that passes the challenge.
+    Required,
+    /// Authorize without a key (`authorized = 1`, empty key).
+    None,
+}
+
+/// One `[[thunderbolt_rules]]` entry. Every field that is set must match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThunderboltRule {
+    pub id: String,
+    /// `Allow` or `Block`.
+    pub action: Action,
+    /// Lowercase UUID.
+    pub unique_id: Option<String>,
+    pub vendor_id: Option<u16>,
+    pub device_id: Option<u16>,
+    pub vendor_name: Option<String>,
+    pub device_name: Option<String>,
+    pub key: KeyMode,
+}
+
+impl ThunderboltRule {
+    #[must_use]
+    pub fn matches(&self, dev: &ThunderboltDevice) -> bool {
+        if let Some(u) = &self.unique_id
+            && u != &dev.unique_id
+        {
+            return false;
+        }
+        if let Some(v) = self.vendor_id
+            && dev.vendor != Some(v)
+        {
+            return false;
+        }
+        if let Some(d) = self.device_id
+            && dev.device != Some(d)
+        {
+            return false;
+        }
+        if let Some(n) = &self.vendor_name
+            && n != &dev.vendor_name
+        {
+            return false;
+        }
+        if let Some(n) = &self.device_name
+            && n != &dev.device_name
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// `[thunderbolt]` plus `[[thunderbolt_rules]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ThunderboltPolicy {
+    pub defaults: ThunderboltDefaults,
+    pub rules: Vec<ThunderboltRule>,
+}
+
+/// Result of evaluating a Thunderbolt device against the policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThunderboltDecision {
+    /// `Allow` or `Block`.
+    pub action: Action,
+    pub key: KeyMode,
+    pub source: DecisionSource,
+}
+
+/// What the reconciler did with a Thunderbolt device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThunderboltOutcome {
+    /// Wrote `authorized = 1`.
+    Authorized,
+    /// Allowed and already authorized: nothing written.
+    AlreadyAuthorized,
+    /// Blocked and not authorized: nothing written.
+    Blocked,
+    /// Wrote `authorized = 0` (domain supports deauthorization).
+    Deauthorized,
+    /// Blocked but authorized, and the domain cannot deauthorize: stays authorized until unplug.
+    RevokeUnsupported,
+    /// Allowed with `key = "required"` on a `secure` domain, but no key is stored.
+    KeyMissing,
+    /// Allowed, but its parent device is not authorized: nothing written.
+    ParentNotAuthorized,
+    /// Authorized before the daemon started and `present_device_action = "keep"`.
+    KeptPresent,
+}
+
+impl ThunderboltOutcome {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Authorized => "authorized",
+            Self::AlreadyAuthorized => "already_authorized",
+            Self::Blocked => "blocked",
+            Self::Deauthorized => "deauthorized",
+            Self::RevokeUnsupported => "revoke_unsupported",
+            Self::KeyMissing => "key_missing",
+            Self::ParentNotAuthorized => "parent_not_authorized",
+            Self::KeptPresent => "kept_present",
+        }
+    }
+}
+
+/// First matching rule wins; no match blocks. Never returns `Reject`.
+#[must_use]
+pub fn decide_thunderbolt(policy: &ThunderboltPolicy, dev: &ThunderboltDevice) -> ThunderboltDecision {
+    for rule in &policy.rules {
+        if rule.matches(dev) {
+            return ThunderboltDecision {
+                action: if rule.action == Action::Allow {
+                    Action::Allow
+                } else {
+                    Action::Block
+                },
+                key: rule.key,
+                source: DecisionSource::MatchedRule {
+                    rule_id: rule.id.clone(),
+                },
+            };
+        }
+    }
+    ThunderboltDecision {
+        action: Action::Block,
+        key: KeyMode::Required,
+        source: DecisionSource::ImplicitDefault,
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -660,6 +831,71 @@ mod tests {
         assert!(!SecurityLevel::NoPcie.allows_pcie());
         assert!(SecurityLevel::User.not_enforceable_reason().is_none());
         assert!(SecurityLevel::None.not_enforceable_reason().is_some());
+    }
+
+    fn rule(id: &str, action: Action) -> ThunderboltRule {
+        ThunderboltRule {
+            id: id.into(),
+            action,
+            unique_id: None,
+            vendor_id: None,
+            device_id: None,
+            vendor_name: None,
+            device_name: None,
+            key: KeyMode::Required,
+        }
+    }
+
+    #[test]
+    fn decide_first_match_wins_and_defaults_to_block() {
+        let dev = ThunderboltDevice::from_raw(raw_dev("0-1")).unwrap();
+        let mut policy = ThunderboltPolicy::default();
+        assert_eq!(decide_thunderbolt(&policy, &dev).action, Action::Block);
+        assert_eq!(decide_thunderbolt(&policy, &dev).source, DecisionSource::ImplicitDefault);
+
+        let mut other = rule("other-uuid", Action::Allow);
+        other.unique_id = Some("d4030000-0080-7708-2297-b11c0a20b022".into());
+        let mut dock = rule("dock", Action::Allow);
+        dock.unique_id = Some(UUID.to_ascii_lowercase());
+        dock.vendor_id = Some(0x0108);
+        dock.device_id = Some(0x2031);
+        dock.key = KeyMode::None;
+        let block_all = rule("block-all", Action::Block);
+        policy.rules = vec![other, dock, block_all];
+
+        let d = decide_thunderbolt(&policy, &dev);
+        assert_eq!(d.action, Action::Allow);
+        assert_eq!(d.key, KeyMode::None);
+        assert_eq!(d.source, DecisionSource::MatchedRule { rule_id: "dock".into() });
+
+        // Same UUID, different device ID: falls through to block-all.
+        let mut spoof = raw_dev("0-1");
+        spoof.device = Some("0x2032".into());
+        let spoof = ThunderboltDevice::from_raw(spoof).unwrap();
+        assert_eq!(
+            decide_thunderbolt(&policy, &spoof).source,
+            DecisionSource::MatchedRule { rule_id: "block-all".into() }
+        );
+    }
+
+    #[test]
+    fn rule_with_vendor_never_matches_device_without_vendor() {
+        let mut r = raw_dev("0-1");
+        r.vendor = None;
+        let dev = ThunderboltDevice::from_raw(r).unwrap();
+        let mut allow = rule("v", Action::Allow);
+        allow.vendor_id = Some(0);
+        assert!(!allow.matches(&dev));
+    }
+
+    #[test]
+    fn reject_action_is_treated_as_block() {
+        let dev = ThunderboltDevice::from_raw(raw_dev("0-1")).unwrap();
+        let policy = ThunderboltPolicy {
+            rules: vec![rule("r", Action::Reject)],
+            ..ThunderboltPolicy::default()
+        };
+        assert_eq!(decide_thunderbolt(&policy, &dev).action, Action::Block);
     }
 
     #[test]

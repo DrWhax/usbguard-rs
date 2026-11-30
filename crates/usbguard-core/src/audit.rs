@@ -6,6 +6,7 @@
 use crate::decision::{DecisionSource, DeviceDecision};
 use crate::device::DeviceSnapshot;
 use crate::policy::Action;
+use crate::thunderbolt::{ThunderboltDecision, ThunderboltDevice, ThunderboltDomain, ThunderboltOutcome};
 
 /// Authenticated actor identity (`SO_PEERCRED` for IPC/D-Bus, or daemon itself for kernel events).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +42,32 @@ pub enum AuditEventKind {
         hash: String,
         rule_id: String,
     },
+    /// A Thunderbolt device was evaluated. Recorded when the outcome for its path changes.
+    ThunderboltEvaluated {
+        sysfs_path: String,
+        unique_id: String,
+        /// `vvvv:dddd`, with `----` for an ID the device does not report.
+        device_id: String,
+        vendor_name: String,
+        device_name: String,
+        hash: String,
+        action: Action,
+        source: DecisionSource,
+        outcome: ThunderboltOutcome,
+    },
+    /// A Thunderbolt device could not be read or written.
+    ThunderboltError { sysfs_path: String, error: String },
+    /// A Thunderbolt domain appeared or its state changed.
+    ThunderboltDomainState {
+        domain: String,
+        security: String,
+        iommu_dma_protection: bool,
+        deauthorization: bool,
+        /// `None`: the firmware has no boot ACL.
+        boot_acl_entries: Option<usize>,
+        /// `None` when the daemon enforces policy on this domain.
+        not_enforced_reason: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +102,54 @@ impl AuditRecord {
                 },
                 action: decision.action,
                 source: decision.source.clone(),
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn thunderbolt_evaluated(
+        actor: PeerIdentity,
+        dev: &ThunderboltDevice,
+        decision: &ThunderboltDecision,
+        outcome: ThunderboltOutcome,
+        hide_pii: bool,
+    ) -> Self {
+        let id = |v: Option<u16>| v.map_or_else(|| String::from("----"), |v| format!("{v:04x}"));
+        let redact = |s: String| if hide_pii { String::from("<redacted>") } else { s };
+        Self {
+            actor,
+            kind: AuditEventKind::ThunderboltEvaluated {
+                sysfs_path: dev.sysfs_path.clone(),
+                unique_id: redact(dev.unique_id.clone()),
+                device_id: format!("{}:{}", id(dev.vendor), id(dev.device)),
+                vendor_name: dev.vendor_name.clone(),
+                device_name: dev.device_name.clone(),
+                hash: redact(dev.hash.to_string()),
+                action: decision.action,
+                source: decision.source.clone(),
+                outcome,
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn thunderbolt_domain_state(
+        actor: PeerIdentity,
+        d: &ThunderboltDomain,
+        not_enforced_reason: Option<String>,
+    ) -> Self {
+        Self {
+            actor,
+            kind: AuditEventKind::ThunderboltDomainState {
+                domain: d.name.clone(),
+                security: d.security.as_str().to_owned(),
+                iommu_dma_protection: d.iommu_dma_protection,
+                deauthorization: d.deauthorization,
+                boot_acl_entries: d
+                    .boot_acl
+                    .as_ref()
+                    .map(|a| a.entries.len().saturating_add(a.invalid_entries)),
+                not_enforced_reason,
             },
         }
     }
@@ -149,6 +224,74 @@ impl AuditRecord {
                 push_json_string(&mut out, hash);
                 out.push_str(",\"rule_id\":");
                 push_json_string(&mut out, rule_id);
+                out.push('}');
+            }
+            AuditEventKind::ThunderboltEvaluated {
+                sysfs_path,
+                unique_id,
+                device_id,
+                vendor_name,
+                device_name,
+                hash,
+                action,
+                source,
+                outcome,
+            } => {
+                out.push_str("{\"type\":\"thunderbolt_evaluated\",\"sysfs_path\":");
+                push_json_string(&mut out, sysfs_path);
+                out.push_str(",\"unique_id\":");
+                push_json_string(&mut out, unique_id);
+                out.push_str(",\"device_id\":");
+                push_json_string(&mut out, device_id);
+                out.push_str(",\"vendor_name\":");
+                push_json_string(&mut out, vendor_name);
+                out.push_str(",\"device_name\":");
+                push_json_string(&mut out, device_name);
+                out.push_str(",\"hash\":");
+                push_json_string(&mut out, hash);
+                out.push_str(",\"action\":");
+                push_json_string(&mut out, action_str(*action));
+                out.push_str(",\"source\":");
+                push_json_string(&mut out, &format!("{source:?}"));
+                out.push_str(",\"outcome\":");
+                push_json_string(&mut out, outcome.as_str());
+                out.push('}');
+            }
+            AuditEventKind::ThunderboltError { sysfs_path, error } => {
+                out.push_str("{\"type\":\"thunderbolt_error\",\"sysfs_path\":");
+                push_json_string(&mut out, sysfs_path);
+                out.push_str(",\"error\":");
+                push_json_string(&mut out, error);
+                out.push('}');
+            }
+            AuditEventKind::ThunderboltDomainState {
+                domain,
+                security,
+                iommu_dma_protection,
+                deauthorization,
+                boot_acl_entries,
+                not_enforced_reason,
+            } => {
+                out.push_str("{\"type\":\"thunderbolt_domain_state\",\"domain\":");
+                push_json_string(&mut out, domain);
+                out.push_str(",\"security\":");
+                push_json_string(&mut out, security);
+                out.push_str(",\"iommu_dma_protection\":");
+                out.push_str(if *iommu_dma_protection { "true" } else { "false" });
+                out.push_str(",\"deauthorization\":");
+                out.push_str(if *deauthorization { "true" } else { "false" });
+                out.push_str(",\"boot_acl_entries\":");
+                match boot_acl_entries {
+                    Some(n) => out.push_str(&n.to_string()),
+                    None => out.push_str("null"),
+                }
+                out.push_str(",\"enforced\":");
+                out.push_str(if not_enforced_reason.is_none() { "true" } else { "false" });
+                out.push_str(",\"not_enforced_reason\":");
+                match not_enforced_reason {
+                    Some(r) => push_json_string(&mut out, r),
+                    None => out.push_str("null"),
+                }
                 out.push('}');
             }
         }

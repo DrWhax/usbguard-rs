@@ -147,8 +147,9 @@ fn main() -> ExitCode {
 
     if cfg.dry_run {
         println!(
-            "dry-run ok: loaded {} rule(s) from {} (mode={:?}, sysfs={}, varlink={:?}, hide_pii={})",
+            "dry-run ok: loaded {} rule(s) and {} thunderbolt rule(s) from {} (mode={:?}, sysfs={}, varlink={:?}, hide_pii={})",
             policy.rules.len(),
+            policy.thunderbolt.rules.len(),
             cfg.policy_path.display(),
             cfg.mode,
             cfg.sysfs_root.display(),
@@ -337,7 +338,13 @@ fn run_desktop_linux(
                             }
                         }
                         Ok(UEventWakeup::Device(dev_ev)) => {
-                            if matches!(dev_ev.action, UEventAction::Add | UEventAction::Change)
+                            if dev_ev.subsystem == "thunderbolt" {
+                                if let Ok(mut rec_guard) = shared.lock()
+                                    && let Err(e) = rec_guard.reconcile_thunderbolt(ReconcileMode::Runtime)
+                                {
+                                    eprintln!("warning: thunderbolt reconciliation: {e}");
+                                }
+                            } else if matches!(dev_ev.action, UEventAction::Add | UEventAction::Change)
                                 && let Ok(mut rec_guard) = shared.lock()
                                 && let Err(e) = rec_guard.reconcile_device(&dev_ev.devpath, ReconcileMode::Runtime, Instant::now())
                             {
@@ -446,7 +453,7 @@ fn report_thunderbolt_state(sysfs_root: &std::path::Path) {
 /// in whatever state the kernel authorized it at boot (and stop enforcement
 /// entirely under `Restart=on-failure` start limits). Only a failure to enumerate
 /// `/sys/bus/usb/devices` at all is fatal.
-fn initial_enumeration<B: usbguard_sysfs::SysFsBackend>(
+fn initial_enumeration<B: usbguard_sysfs::SysFsBackend + usbguard_sysfs::ThunderboltBackend>(
     rec: &mut usbguard_daemon::reconciler::Reconciler<B>,
 ) -> Result<(), usbguard_sysfs::SysFsError> {
     use usbguard_daemon::reconciler::ReconcileMode;
@@ -574,7 +581,11 @@ fn run_platform(
                 }
             }
             Ok(UEventWakeup::Device(ev)) => {
-                if matches!(ev.action, UEventAction::Add | UEventAction::Change)
+                if ev.subsystem == "thunderbolt" {
+                    if let Err(err) = reconciler.reconcile_thunderbolt(ReconcileMode::Runtime) {
+                        eprintln!("warning: thunderbolt reconciliation: {err}");
+                    }
+                } else if matches!(ev.action, UEventAction::Add | UEventAction::Change)
                     && let Err(err) = reconciler.reconcile_device(
                         &ev.devpath,
                         ReconcileMode::Runtime,

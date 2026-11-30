@@ -29,6 +29,10 @@ pub struct MockSysFs {
     pub tb_domains: Vec<RawThunderboltDomain>,
     /// Keyed by sysfs path. Host routers may be inserted; they are never listed.
     pub tb_devices: BTreeMap<String, RawThunderboltDevice>,
+    /// Every Thunderbolt attribute write, in order: `(sysfs_path, attribute, value)`.
+    pub tb_writes: Vec<(String, String, String)>,
+    /// Writes to these paths fail with `SysFsError::Io`.
+    pub tb_fail_writes: std::collections::BTreeSet<String>,
 }
 
 impl MockSysFs {
@@ -183,5 +187,49 @@ impl ThunderboltBackend for MockSysFs {
             .ok_or_else(|| SysFsError::NotFound(sysfs_path.to_owned()))?;
         ThunderboltDevice::from_raw(raw.clone())
             .map_err(|e| SysFsError::InvalidDevice(format!("{sysfs_path}: {e}")))
+    }
+
+    fn authorize_thunderbolt(&mut self, sysfs_path: &str, clear_key: bool) -> Result<(), SysFsError> {
+        self.check_tb_writable(sysfs_path)?;
+        let raw = self
+            .tb_devices
+            .get_mut(sysfs_path)
+            .ok_or_else(|| SysFsError::NotFound(sysfs_path.to_owned()))?;
+        if clear_key && raw.key_attr_present {
+            self.tb_writes
+                .push((sysfs_path.to_owned(), "key".into(), "\n".into()));
+        }
+        raw.authorized = String::from("1");
+        self.tb_writes
+            .push((sysfs_path.to_owned(), "authorized".into(), "1".into()));
+        Ok(())
+    }
+
+    fn deauthorize_thunderbolt(&mut self, sysfs_path: &str) -> Result<(), SysFsError> {
+        self.check_tb_writable(sysfs_path)?;
+        let raw = self
+            .tb_devices
+            .get_mut(sysfs_path)
+            .ok_or_else(|| SysFsError::NotFound(sysfs_path.to_owned()))?;
+        if raw.authorized.trim() == "0" {
+            return Ok(());
+        }
+        raw.authorized = String::from("0");
+        self.tb_writes
+            .push((sysfs_path.to_owned(), "authorized".into(), "0".into()));
+        Ok(())
+    }
+}
+
+impl MockSysFs {
+    fn check_tb_writable(&self, sysfs_path: &str) -> Result<(), SysFsError> {
+        if self.tb_fail_writes.contains(sysfs_path) {
+            return Err(SysFsError::Io(format!("{sysfs_path}: injected write failure")));
+        }
+        let name = sysfs_path.rsplit('/').next().unwrap_or_default();
+        match parse_device_name(name) {
+            Some((_, route)) if route != 0 => Ok(()),
+            _ => Err(SysFsError::InvalidDevice(format!("{sysfs_path}: not a Thunderbolt device"))),
+        }
     }
 }

@@ -18,7 +18,7 @@ use usbguard_core::audit::PeerIdentity;
 use usbguard_core::hash::DeviceHash;
 use usbguard_core::policy::Action;
 use usbguard_core::varlink::{encode_devices_json, encode_rules_json};
-use usbguard_sysfs::SysFsBackend;
+use usbguard_sysfs::{SysFsBackend, ThunderboltBackend};
 use usbguard_sysfs::policy_fs::{PolicyLoadOptions, load_policy_path};
 use zbus::message::{Flags, Header};
 use zbus::object_server::SignalEmitter;
@@ -69,7 +69,7 @@ fn read_proc_primary_gid(pid: u32) -> u32 {
     u32::MAX
 }
 
-pub struct DbusManager<B: SysFsBackend + Send + 'static> {
+pub struct DbusManager<B: SysFsBackend + ThunderboltBackend + Send + 'static> {
     reconciler: Arc<Mutex<Reconciler<B>>>,
     limiter: Arc<Mutex<AuthRateLimiter>>,
     policy_path: PathBuf,
@@ -77,7 +77,7 @@ pub struct DbusManager<B: SysFsBackend + Send + 'static> {
     connection: Connection,
 }
 
-impl<B: SysFsBackend + Send + 'static> DbusManager<B> {
+impl<B: SysFsBackend + ThunderboltBackend + Send + 'static> DbusManager<B> {
     #[must_use]
     pub fn new(
         reconciler: Arc<Mutex<Reconciler<B>>>,
@@ -240,7 +240,7 @@ impl<B: SysFsBackend + Send + 'static> DbusManager<B> {
 }
 
 #[interface(name = "org.usbguardrs1.Manager")]
-impl<B: SysFsBackend + Send + 'static> DbusManager<B> {
+impl<B: SysFsBackend + ThunderboltBackend + Send + 'static> DbusManager<B> {
     async fn list_devices(&self, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<Vec<String>> {
         let _peer = self
             .authorize_polkit(&header, "org.usbguardrs1.Manager.ListDevices", None, &[])

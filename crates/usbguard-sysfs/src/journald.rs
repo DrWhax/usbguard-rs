@@ -110,6 +110,48 @@ pub fn encode_journald_payload(record: &AuditRecord) -> Vec<u8> {
             push_field(&mut buf, "USBGUARD_DEVICE_HASH", hash);
             push_field(&mut buf, "USBGUARD_RULE_ID", rule_id);
         }
+        AuditEventKind::ThunderboltEvaluated {
+            sysfs_path,
+            unique_id,
+            device_id,
+            vendor_name,
+            device_name,
+            hash,
+            action,
+            source,
+            outcome,
+        } => {
+            push_field(&mut buf, "USBGUARD_EVENT", "thunderbolt_evaluated");
+            push_field(&mut buf, "USBGUARD_SYSFS_PATH", sysfs_path);
+            push_field(&mut buf, "USBGUARD_TB_UNIQUE_ID", unique_id);
+            push_field(&mut buf, "USBGUARD_DEVICE_ID", device_id);
+            push_field(&mut buf, "USBGUARD_TB_VENDOR_NAME", vendor_name);
+            push_field(&mut buf, "USBGUARD_DEVICE_NAME", device_name);
+            push_field(&mut buf, "USBGUARD_DEVICE_HASH", hash);
+            push_field(&mut buf, "USBGUARD_ACTION", &format!("{action:?}"));
+            push_field(&mut buf, "USBGUARD_SOURCE", &format!("{source:?}"));
+            push_field(&mut buf, "USBGUARD_TB_OUTCOME", outcome.as_str());
+        }
+        AuditEventKind::ThunderboltError { sysfs_path, error } => {
+            push_field(&mut buf, "USBGUARD_EVENT", "thunderbolt_error");
+            push_field(&mut buf, "USBGUARD_SYSFS_PATH", sysfs_path);
+            push_field(&mut buf, "USBGUARD_ERROR", error);
+        }
+        AuditEventKind::ThunderboltDomainState {
+            domain,
+            security,
+            not_enforced_reason,
+            ..
+        } => {
+            push_field(&mut buf, "USBGUARD_EVENT", "thunderbolt_domain_state");
+            push_field(&mut buf, "USBGUARD_TB_DOMAIN", domain);
+            push_field(&mut buf, "USBGUARD_TB_SECURITY", security);
+            push_field(
+                &mut buf,
+                "USBGUARD_TB_ENFORCED",
+                if not_enforced_reason.is_none() { "true" } else { "false" },
+            );
+        }
     }
     buf
 }

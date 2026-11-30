@@ -328,13 +328,14 @@ pub fn append_permanent_rule(
 
     if meta.is_dir() {
         let dropin_path = policy_path.join(GUI_DROPIN_FILENAME);
-        let mut dropin_rules = if dropin_path.exists() {
-            load_policy_file(&dropin_path, opts)?.rules
+        // Keep every rule already in the drop-in, including Thunderbolt rules.
+        let mut dropin = if dropin_path.exists() {
+            load_policy_file(&dropin_path, opts)?
         } else {
-            Vec::new()
+            Policy::default()
         };
-        dropin_rules.push(rule);
-        let rendered = render_rules_fragment_toml(&dropin_rules);
+        dropin.rules.push(rule);
+        let rendered = render_rules_fragment_toml(&dropin.rules, &dropin.thunderbolt.rules);
         write_policy_atomic(&dropin_path, &rendered)?;
         let reloaded = load_policy_dir(policy_path, opts)?;
         Ok((reloaded, assigned_id))
@@ -515,5 +516,51 @@ mod tests {
         assert_eq!(id3, "allow-gui-single");
         assert_eq!(pol3.rules.len(), 1);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    /// Appending a USB rule must never drop `[thunderbolt]` settings or
+    /// `[[thunderbolt_rules]]`, neither in a single file nor in the GUI drop-in.
+    #[test]
+    fn permanent_rule_append_preserves_thunderbolt_policy() {
+        use usbguard_core::policy::{Action, PolicyRule, PresentAction};
+
+        let opts = PolicyLoadOptions {
+            check_permissions: true,
+            require_root_owned: false,
+        };
+        let rule = |id: &str| PolicyRule {
+            id: id.to_owned(),
+            action: Action::Block,
+            device_id: None,
+            name: Some(String::from("x")),
+            serial: None,
+            hash: None,
+            parent_hash: None,
+            via_port: None,
+            connect_type: None,
+            interfaces: None,
+            allow_interfaces: None,
+        };
+        let tb = "version = 1\n[thunderbolt]\npresent_device_action = \"keep\"\n\
+[[thunderbolt_rules]]\nid = \"dock\"\naction = \"allow\"\n\
+unique_id = \"d4030000-0080-7708-2297-b11c0a20b021\"\n";
+
+        let dir = temp_dir("perm_tb_file");
+        let file = dir.join("policy.toml");
+        write_policy_atomic(&file, tb).unwrap();
+        let (pol, _) = append_permanent_rule(&file, opts, rule("usb-a")).unwrap();
+        assert_eq!(pol.thunderbolt.rules.len(), 1);
+        assert_eq!(pol.thunderbolt.defaults.present_device_action, PresentAction::Keep);
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir = temp_dir("perm_tb_dir");
+        write_policy_atomic(&dir.join("10-base.toml"), "version = 1\n").unwrap();
+        let gui = "version = 1\n[[thunderbolt_rules]]\nid = \"gui-dock\"\naction = \"allow\"\n\
+unique_id = \"d4030000-0080-7708-2297-b11c0a20b021\"\n";
+        write_policy_atomic(&dir.join(GUI_DROPIN_FILENAME), gui).unwrap();
+        let (pol, _) = append_permanent_rule(&dir, opts, rule("usb-b")).unwrap();
+        assert_eq!(pol.rules.len(), 1);
+        assert_eq!(pol.thunderbolt.rules.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

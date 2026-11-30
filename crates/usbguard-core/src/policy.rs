@@ -279,6 +279,8 @@ impl PolicyRule {
 pub struct Policy {
     pub defaults: PolicyDefaults,
     pub rules: Vec<PolicyRule>,
+    /// `[thunderbolt]` and `[[thunderbolt_rules]]`.
+    pub thunderbolt: crate::thunderbolt::ThunderboltPolicy,
 }
 
 /// Lint warnings surfaced by `usbguard-cli validate`.
@@ -293,6 +295,12 @@ pub enum PolicyWarning {
     /// `controller_authorized_default = "keep"` leaves the kernel default in place, so
     /// new devices are authorized (and drivers bind) before the daemon reconciles them.
     ControllerDefaultKeep,
+    /// A Thunderbolt `allow` rule does not pin `unique_id`, so it allows every
+    /// device of that model (or every device at all).
+    ThunderboltAllowWithoutUniqueId { rule_id: String },
+    /// A Thunderbolt `allow` rule uses `key = "none"`: on a `secure` domain the
+    /// device is authorized without the key challenge.
+    ThunderboltAllowWithoutKey { rule_id: String },
 }
 
 impl Policy {
@@ -303,6 +311,20 @@ impl Policy {
         let mut warnings = Vec::new();
         if self.defaults.controller_authorized_default == ControllerAuthorizedDefault::Keep {
             warnings.push(PolicyWarning::ControllerDefaultKeep);
+        }
+        for rule in &self.thunderbolt.rules {
+            if rule.action == Action::Allow {
+                if rule.unique_id.is_none() {
+                    warnings.push(PolicyWarning::ThunderboltAllowWithoutUniqueId {
+                        rule_id: rule.id.clone(),
+                    });
+                }
+                if rule.key == crate::thunderbolt::KeyMode::None {
+                    warnings.push(PolicyWarning::ThunderboltAllowWithoutKey {
+                        rule_id: rule.id.clone(),
+                    });
+                }
+            }
         }
         for (index, rule) in self.rules.iter().enumerate() {
             if rule.id.trim().is_empty() {

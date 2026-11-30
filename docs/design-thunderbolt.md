@@ -1,6 +1,6 @@
 # Design: Thunderbolt / USB4 Device Authorization
 
-Status: phase 1 (read-only) implemented. Phases 2–6 are not implemented.
+Status: phases 1 (read-only) and 2 (`user` enforcement) implemented. Phases 3–6 are not implemented.
 
 ## Goal
 
@@ -196,7 +196,8 @@ On `ENOBUFS`, the daemon reconciles both USB and Thunderbolt.
 
 ### Temporary Overrides
 
-- Overrides use the existing `TempOverrides` store, keyed by the Thunderbolt hash.
+- Phase 2: the Thunderbolt pass ignores temporary overrides. The existing USB override API (`SetTemporaryOverride`) accepts any hash and must not become a way to authorize PCIe devices under the USB Polkit action. A test checks this.
+- Phase 4: Thunderbolt overrides get their own store and their own Polkit action.
 - An `allow` override authorizes without a key and never enrolls.
 - When an override expires on a domain without `deauthorization`, the tunnel stays up until unplug. The tray and the CLI show "until unplugged" for these devices, not a countdown.
 
@@ -256,18 +257,21 @@ usbguard-cli validate         # new Thunderbolt warnings
 
 ## Audit Records
 
-New `AuditEventKind` variants:
+Implemented in phase 2 as three `AuditEventKind` variants. The outcome of a pass is a field, not a separate event kind, so that one record type covers every device decision.
 
-| Kind | Fields |
+| Kind (`type` in JSON) | Fields |
 | --- | --- |
-| `ThunderboltEvaluated` | path, domain, `unique_id`, IDs, names, hash, action, source, method (`user`, `key_challenge`, `key_enrolled`, `none`) |
-| `ThunderboltChallengeFailed` | path, `unique_id`, hash |
-| `ThunderboltKeyMissing` | path, `unique_id`, rule id |
-| `ThunderboltRevokeUnsupported` | path, `unique_id`, hash |
-| `ThunderboltDomainState` | domain, security level, `iommu_dma_protection`, `deauthorization`, `boot_acl` count |
-| `ThunderboltEnforcementDisabled` | reason (`boltd_active`, `level_none`, `config_off`) |
+| `ThunderboltEvaluated` (`thunderbolt_evaluated`) | path, `unique_id`, device ID (`vvvv:dddd`, `----` when missing), vendor and device names, hash, action, decision source, outcome |
+| `ThunderboltError` (`thunderbolt_error`) | path, error |
+| `ThunderboltDomainState` (`thunderbolt_domain_state`) | domain, security level, `iommu_dma_protection`, `deauthorization`, `boot_acl` entry count (`null` without a boot ACL), `enforced`, `not_enforced_reason` |
 
-With `hide_pii`, the daemon hashes `unique_id` and the names, the same as USB serial numbers.
+Outcomes: `authorized`, `already_authorized`, `blocked`, `deauthorized`, `revoke_unsupported`, `key_missing`, `parent_not_authorized`, `kept_present`. Phase 3 adds `challenge_failed` and `key_enrolled`.
+
+Not-enforced reasons: `enforce = "off"` in the policy, `boltd` running, or the security level (`none`, `dponly`, `usbonly`, `nopcie`, unknown).
+
+The daemon keeps the last record per domain and device path, and writes a new record only when it changes. `authorized` followed by `already_authorized` (and `deauthorized` followed by `blocked`) count as no change. Without this, every `change` uevent that follows the daemon's own write would add a record for every device.
+
+With `hide_pii`, the daemon redacts `unique_id` and the hash, the same as USB serial numbers and hashes. Names are kept, as for USB.
 
 ## Code Changes
 
@@ -289,7 +293,7 @@ Constraints that stay in place: no unsafe code outside the isolated FFI in `usbg
 Each phase ends with tests passing and can be merged on its own.
 
 1. **Read-only.** Core types and parsing, sysfs reads, `usbguard-cli thunderbolt list`, `validate` warnings, startup domain report. No writes. **Done** (`usbguard-core/src/thunderbolt.rs`, `usbguard-sysfs/src/thunderbolt.rs`, `ThunderboltBackend` trait with Linux and mock implementations). The `validate` warnings about Thunderbolt rules come with phase 2, together with the rules.
-2. **`user` enforcement.** Policy sections, reconciler pass, uevents, audit, `boltd` detection, systemd changes.
+2. **`user` enforcement.** Policy sections, reconciler pass, uevents, audit, `boltd` detection, systemd changes. **Done.** On `secure` domains, `key = "none"` rules work; `key = "required"` rules leave the device blocked with outcome `key_missing` until phase 3. No systemd change was needed: writes resolve under `/sys/devices`, which is already in `ReadWritePaths`. USB permanent-rule writes keep `[thunderbolt]` and `[[thunderbolt_rules]]` (they re-render the whole file or drop-in), with a test.
 3. **`secure` mode.** Key store, enrollment, challenge, `forget`.
 4. **Control plane.** D-Bus, Varlink, Polkit, CLI `allow`/`block`, `generate-policy --thunderbolt`, tray.
 5. **`boot_acl`.** `clear` and `sync`.
@@ -345,6 +349,12 @@ These must be confirmed before or during phase 2:
 5. ~~That `thunderbolt.xdomain` is the right module parameter for turning off host-to-host links.~~ Confirmed: `/sys/module/thunderbolt/parameters/xdomain` exists on the reference machine.
 6. Whether firmware-authorized `boot_acl` devices show `boot=1`, and whether they appear before `usbguard-rs` starts on a typical boot.
 7. How Intel TB4 (firmware connection manager) and USB4 software connection manager systems differ in `deauthorization` support.
+8. That writing `"\n"` to `key` clears a key the kernel holds (used for `key = "none"` on `secure` domains).
+9. Whether writing `0` to `authorized` of a device that is already `0` is an error. The backend avoids it by reading `authorized` first.
+
+## Notes for Phase 3
+
+- A device on a `secure` domain that is already authorized without a key (`authorized = 1`, for example by the firmware) while its rule says `key = "required"` is currently reported as `already_authorized`. Phase 3 must decide whether that counts as unsatisfied (deauthorize where supported, otherwise `revoke_unsupported`).
 
 ## Decisions
 

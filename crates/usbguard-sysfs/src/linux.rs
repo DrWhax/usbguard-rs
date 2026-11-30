@@ -239,7 +239,7 @@ impl LinuxSysFs {
         Ok(buf)
     }
 
-    fn write_attr(dir: &Path, name: &str, value: &str) -> Result<(), SysFsError> {
+    pub(crate) fn write_attr(dir: &Path, name: &str, value: &str) -> Result<(), SysFsError> {
         let p = dir.join(name);
         let mut f = OpenOptions::new()
             .write(true)
@@ -861,8 +861,17 @@ fn read_signal(fd: RawFd) -> Result<Option<UEventWakeup>, SysFsError> {
     }
 }
 
+/// UEvents that wake the reconciler: USB devices, and Thunderbolt devices and
+/// domains. Thunderbolt XDomain links and services are ignored.
+fn is_wakeup_uevent(subsystem: &str, devtype: Option<&str>) -> bool {
+    matches!(
+        (subsystem, devtype),
+        ("usb", Some("usb_device")) | ("thunderbolt", Some("thunderbolt_device" | "thunderbolt_domain"))
+    )
+}
+
 /// Drains up to `max_ignored` filtered/non-USB/interrupted datagrams until either a verified
-/// `SUBSYSTEM=usb` + `DEVTYPE=usb_device` event (or `Overflow`) is found, the kernel socket
+/// wakeup event (see [`is_wakeup_uevent`]) or `Overflow` is found, the kernel socket
 /// returns `EAGAIN` (`RecvOutcome::WouldBlock`), or the per-call budget is reached
 /// (`RecvOutcome::Yield`). Returning `WouldBlock` strictly on `EAGAIN` guarantees that
 /// edge-triggered `AsyncFd::clear_ready()` can never strand subsequent USB events queued behind
@@ -985,8 +994,7 @@ fn recv_verified_uevent_bounded(
             continue;
         };
         if let Ok(ev) = parse_netlink_uevent(bytes)
-            && ev.subsystem == "usb"
-            && ev.devtype.as_deref() == Some("usb_device")
+            && is_wakeup_uevent(&ev.subsystem, ev.devtype.as_deref())
         {
             return Ok(RecvOutcome::Event(UEventWakeup::Device(ev)));
         }
@@ -999,6 +1007,18 @@ fn recv_verified_uevent_bounded(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    #[test]
+    fn wakeup_filter_accepts_usb_and_thunderbolt_devices_only() {
+        assert!(super::is_wakeup_uevent("usb", Some("usb_device")));
+        assert!(super::is_wakeup_uevent("thunderbolt", Some("thunderbolt_device")));
+        assert!(super::is_wakeup_uevent("thunderbolt", Some("thunderbolt_domain")));
+        assert!(!super::is_wakeup_uevent("thunderbolt", Some("thunderbolt_xdomain")));
+        assert!(!super::is_wakeup_uevent("thunderbolt", Some("thunderbolt_service")));
+        assert!(!super::is_wakeup_uevent("thunderbolt", None));
+        assert!(!super::is_wakeup_uevent("usb", Some("usb_interface")));
+        assert!(!super::is_wakeup_uevent("hid", None));
+    }
+
     use super::*;
 
     #[test]

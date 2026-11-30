@@ -129,4 +129,15 @@ pub trait ThunderboltBackend {
 
     /// Reads and validates one Thunderbolt device. Never reads the `key` attribute.
     fn read_thunderbolt_device(&self, sysfs_path: &str) -> Result<ThunderboltDevice, SysFsError>;
+
+    /// Writes `authorized = 1`, which creates the device's PCIe tunnels.
+    ///
+    /// With `clear_key`, first clears any key the kernel holds for the device
+    /// (`key = "\n"`, only when the `key` attribute exists), so that on a `secure`
+    /// domain the device is authorized without storing a key in it.
+    fn authorize_thunderbolt(&mut self, sysfs_path: &str, clear_key: bool) -> Result<(), SysFsError>;
+
+    /// Writes `authorized = 0` when the device is currently authorized; otherwise
+    /// writes nothing. Callers must check that the domain supports deauthorization.
+    fn deauthorize_thunderbolt(&mut self, sysfs_path: &str) -> Result<(), SysFsError>;
 }
