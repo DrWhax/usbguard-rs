@@ -57,6 +57,12 @@ pub enum AuditEventKind {
     },
     /// A Thunderbolt device could not be read or written.
     ThunderboltError { sysfs_path: String, error: String },
+    /// A secure-connect key was generated, stored and written to a device.
+    ThunderboltKeyEnrolled {
+        sysfs_path: String,
+        unique_id: String,
+        hash: String,
+    },
     /// A Thunderbolt domain appeared or its state changed.
     ThunderboltDomainState {
         domain: String,
@@ -128,6 +134,19 @@ impl AuditRecord {
                 action: decision.action,
                 source: decision.source.clone(),
                 outcome,
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn thunderbolt_key_enrolled(actor: PeerIdentity, dev: &ThunderboltDevice, hide_pii: bool) -> Self {
+        let redact = |s: String| if hide_pii { String::from("<redacted>") } else { s };
+        Self {
+            actor,
+            kind: AuditEventKind::ThunderboltKeyEnrolled {
+                sysfs_path: dev.sysfs_path.clone(),
+                unique_id: redact(dev.unique_id.clone()),
+                hash: redact(dev.hash.to_string()),
             },
         }
     }
@@ -255,6 +274,19 @@ impl AuditRecord {
                 push_json_string(&mut out, &format!("{source:?}"));
                 out.push_str(",\"outcome\":");
                 push_json_string(&mut out, outcome.as_str());
+                out.push('}');
+            }
+            AuditEventKind::ThunderboltKeyEnrolled {
+                sysfs_path,
+                unique_id,
+                hash,
+            } => {
+                out.push_str("{\"type\":\"thunderbolt_key_enrolled\",\"sysfs_path\":");
+                push_json_string(&mut out, sysfs_path);
+                out.push_str(",\"unique_id\":");
+                push_json_string(&mut out, unique_id);
+                out.push_str(",\"hash\":");
+                push_json_string(&mut out, hash);
                 out.push('}');
             }
             AuditEventKind::ThunderboltError { sysfs_path, error } => {

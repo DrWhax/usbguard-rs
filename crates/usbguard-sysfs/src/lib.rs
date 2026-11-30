@@ -9,6 +9,7 @@ pub mod linux;
 pub mod mock;
 pub mod peer_cred;
 pub mod policy_fs;
+pub mod tb_keys;
 pub mod thunderbolt;
 
 use std::fmt;
@@ -47,7 +48,7 @@ pub mod oflags {
 use usbguard_core::decision::DeviceDecision;
 use usbguard_core::device::DeviceSnapshot;
 use usbguard_core::policy::{ControllerAuthorizedDefault, InterfaceAuthorizedDefault};
-use usbguard_core::thunderbolt::{ThunderboltDevice, ThunderboltDomain};
+use usbguard_core::thunderbolt::{ChallengeResult, ThunderboltDevice, ThunderboltDomain, ThunderboltKey};
 use usbguard_core::uevent::KernelUEvent;
 
 /// Events delivered to the daemon's single-threaded reconciliation loop.
@@ -140,4 +141,17 @@ pub trait ThunderboltBackend {
     /// Writes `authorized = 0` when the device is currently authorized; otherwise
     /// writes nothing. Callers must check that the domain supports deauthorization.
     fn deauthorize_thunderbolt(&mut self, sysfs_path: &str) -> Result<(), SysFsError>;
+
+    /// Secure connect: writes `key`, then `authorized = 2`, so the kernel challenges
+    /// the device with the key. A wrong answer is `Ok(ChallengeResult::Rejected)`;
+    /// other failures are errors.
+    fn challenge_thunderbolt(
+        &mut self,
+        sysfs_path: &str,
+        key: &ThunderboltKey,
+    ) -> Result<ChallengeResult, SysFsError>;
+
+    /// Secure-connect enrollment: writes `key`, then `authorized = 1`, so the
+    /// device stores the key in its NVM and gets PCIe tunnels.
+    fn enroll_thunderbolt(&mut self, sysfs_path: &str, key: &ThunderboltKey) -> Result<(), SysFsError>;
 }

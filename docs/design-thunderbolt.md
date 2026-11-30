@@ -1,6 +1,6 @@
 # Design: Thunderbolt / USB4 Device Authorization
 
-Status: phases 1 (read-only) and 2 (`user` enforcement) implemented. Phases 3–6 are not implemented.
+Status: phases 1 (read-only), 2 (`user` enforcement) and 3 (`secure` mode) implemented. Phases 4–6 are not implemented.
 
 ## Goal
 
@@ -149,14 +149,25 @@ The `unique_id` is the policy identity. In `secure` mode, the stored key is the 
 
 ## Key Store
 
-- Path: `/var/lib/usbguard-rs/thunderbolt/keys/<unique_id>.key`, directory mode `0700`, file mode `0600`, owner `root`.
-- Contents: 64 lowercase hex characters and a newline.
-- Generation: 32 bytes from `getrandom(2)`, in `usbguard-sysfs` because that crate holds the FFI.
-- File I/O uses the same rules as policy files: `O_NOFOLLOW | O_CLOEXEC`, `fstat` owner and mode checks, temporary file plus `sync_all()` plus atomic rename.
+Implemented in `crates/usbguard-sysfs/src/tb_keys.rs` (`ThunderboltKeyStore` trait, `FileKeyStore`, `DisabledKeyStore`; `MemoryKeyStore` in the mock module).
+
+- Path: `<state_dir>/thunderbolt/keys/<unique_id>.key`. The daemon's `--state-dir` defaults to `/var/lib/usbguard-rs`; the systemd units create it with `StateDirectory=usbguard-rs` and `StateDirectoryMode=0700`.
+- The key directory is created with mode `0700`. Loading and storing refuse a directory that is a symlink, is accessible by group or others, or (outside tests) is not owned by root. Key files must be owner-only (`0600`/`0400`), regular, root-owned, and are opened with `O_NOFOLLOW | O_CLOEXEC` and checked with `fstat`.
+- Contents: 64 lowercase hex characters and a newline. A corrupt file is an error, and the device stays blocked.
+- Generation: 32 bytes from `/dev/urandom`, which must be a character device. This avoids new FFI; `DevicePolicy=closed` and `PrivateDevices=yes` still allow `/dev/urandom`.
+- Writes use the policy writer: temporary file `0600` plus `sync_all()` plus atomic rename plus directory sync.
 - `unique_id` is validated as a UUID before it becomes part of a path.
-- The daemon writes the key to disk before it writes `authorized=1` during enrollment. If the sysfs write fails, it deletes the key file.
-- Keys never appear in audit records, D-Bus or Varlink replies, or logs.
-- `usbguard-cli thunderbolt forget <unique_id>` deletes a key. The device must be enrolled again.
+- `ThunderboltKey` has a redacted `Debug` and clears its bytes on drop (best effort).
+- Enrollment stores the new key before writing it to the device. If the device write fails, the previous key is restored (or the new one deleted when there was none).
+- Keys never appear in audit records or logs (tested). The mock backend logs key writes as `<key>`.
+- Until the daemon configures a store, `DisabledKeyStore` holds no keys and refuses enrollment.
+- `usbguard-cli thunderbolt forget <unique_id> [--state-dir P]` deletes a key file directly. The daemon reads keys at challenge time and caches nothing, so this needs no daemon call. The device stays blocked until it is enrolled again. `usbguard-cli thunderbolt list` shows `stored_key=yes|no|unknown` (unknown without permission to read the directory).
+
+### Challenge and Enrollment in the Reconciler
+
+- `allow` + `key = "required"` + `secure` domain + device not authorized: no key attribute or no stored key → `key_missing`. Stored key → write `key`, then `authorized = 2`. `EKEYREJECTED` → `challenge_failed`; other errors are errors.
+- A failed challenge is remembered for that device (path and hash) until it disappears. Later passes report `challenge_failed` without writing. There is no fallback to `authorized = 1` and no automatic re-enrollment.
+- `Reconciler::enroll_thunderbolt(actor, hash)` is the only enrollment path. It requires an enforced `secure` domain, a device that is not authorized and supports secure connect, an authorized parent, and a policy decision of `allow` with `key = "required"`. It audits `thunderbolt_key_enrolled` with the actor, clears a remembered challenge failure, and runs a Thunderbolt pass (outcome `key_enrolled`). Phase 4 exposes it through D-Bus, Varlink, the CLI and the tray.
 
 ## Reconciliation
 
@@ -265,7 +276,7 @@ Implemented in phase 2 as three `AuditEventKind` variants. The outcome of a pass
 | `ThunderboltError` (`thunderbolt_error`) | path, error |
 | `ThunderboltDomainState` (`thunderbolt_domain_state`) | domain, security level, `iommu_dma_protection`, `deauthorization`, `boot_acl` entry count (`null` without a boot ACL), `enforced`, `not_enforced_reason` |
 
-Outcomes: `authorized`, `already_authorized`, `authorized_without_key`, `blocked`, `deauthorized`, `revoke_unsupported`, `key_missing`, `parent_not_authorized`, `kept_present`. Phase 3 adds `challenge_failed` and `key_enrolled`.
+Outcomes: `authorized`, `already_authorized`, `authorized_without_key`, `blocked`, `deauthorized`, `revoke_unsupported`, `key_missing`, `parent_not_authorized`, `kept_present`, `key_verified`, `challenge_failed`, `key_enrolled`. Phase 3 also added the `ThunderboltKeyEnrolled` (`thunderbolt_key_enrolled`) record: path, `unique_id`, hash, and the actor who enrolled.
 
 Not-enforced reasons: `enforce = "off"` in the policy, `boltd` running, or the security level (`none`, `dponly`, `usbonly`, `nopcie`, unknown).
 
@@ -294,7 +305,7 @@ Each phase ends with tests passing and can be merged on its own.
 
 1. **Read-only.** Core types and parsing, sysfs reads, `usbguard-cli thunderbolt list`, `validate` warnings, startup domain report. No writes. **Done** (`usbguard-core/src/thunderbolt.rs`, `usbguard-sysfs/src/thunderbolt.rs`, `ThunderboltBackend` trait with Linux and mock implementations). The `validate` warnings about Thunderbolt rules come with phase 2, together with the rules.
 2. **`user` enforcement.** Policy sections, reconciler pass, uevents, audit, `boltd` detection, systemd changes. **Done.** On `secure` domains, `key = "none"` rules work; `key = "required"` rules leave the device blocked with outcome `key_missing` until phase 3. No systemd change was needed: writes resolve under `/sys/devices`, which is already in `ReadWritePaths`. USB permanent-rule writes keep `[thunderbolt]` and `[[thunderbolt_rules]]` (they re-render the whole file or drop-in), with a test.
-3. **`secure` mode.** Key store, enrollment, challenge, `forget`.
+3. **`secure` mode.** Key store, enrollment, challenge, `forget`. **Done**, except that enrollment cannot be triggered from outside the daemon until phase 4.
 4. **Control plane.** D-Bus, Varlink, Polkit, CLI `allow`/`block`, `generate-policy --thunderbolt`, tray.
 5. **`boot_acl`.** `clear` and `sync`.
 6. **Docs.**

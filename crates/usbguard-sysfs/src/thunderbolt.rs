@@ -3,18 +3,23 @@
 //! Read-only: nothing here writes `authorized`, `key` or `boot_acl`, and the `key`
 //! attribute is only checked for existence, never read.
 
-use std::fs;
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use usbguard_core::thunderbolt::{
-    BoltStatus, RawThunderboltDevice, RawThunderboltDomain, ThunderboltDevice, ThunderboltDomain,
+    BoltStatus, ChallengeResult, RawThunderboltDevice, ThunderboltKey, RawThunderboltDomain, ThunderboltDevice, ThunderboltDomain,
     parse_device_name, route_depth,
 };
 use usbguard_core::uevent::parse_sysfs_uevent_file;
 
 use crate::linux::LinuxSysFs;
+use crate::oflags::{O_CLOEXEC, O_NOFOLLOW};
 use crate::{SysFsError, ThunderboltBackend};
+
+/// `EKEYREJECTED` (asm-generic): the device failed the key challenge.
+const EKEYREJECTED: i32 = 129;
 
 const DEVTYPE_DOMAIN: &str = "thunderbolt_domain";
 const DEVTYPE_DEVICE: &str = "thunderbolt_device";
@@ -170,6 +175,51 @@ impl ThunderboltBackend for LinuxSysFs {
             return Ok(());
         }
         Self::write_attr(&dir, "authorized", "0")
+    }
+
+    fn challenge_thunderbolt(
+        &mut self,
+        sysfs_path: &str,
+        key: &ThunderboltKey,
+    ) -> Result<ChallengeResult, SysFsError> {
+        let dir = self.thunderbolt_device_dir(sysfs_path)?;
+        if fs::symlink_metadata(dir.join("key")).is_err() {
+            return Err(SysFsError::InvalidDevice(format!(
+                "{sysfs_path}: device has no key attribute (no secure connect)"
+            )));
+        }
+        let mut hex = key.to_hex();
+        let res = Self::write_attr(&dir, "key", &hex);
+        hex.clear();
+        res?;
+        let p = dir.join("authorized");
+        let write = OpenOptions::new()
+            .write(true)
+            .custom_flags(O_NOFOLLOW | O_CLOEXEC)
+            .open(&p)
+            .and_then(|mut f| f.write_all(b"2"));
+        match write {
+            Ok(()) => Ok(ChallengeResult::Accepted),
+            Err(e) if e.raw_os_error() == Some(EKEYREJECTED) => Ok(ChallengeResult::Rejected),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(19) => {
+                Err(SysFsError::NotFound(p.display().to_string()))
+            }
+            Err(e) => Err(SysFsError::Io(format!("{}: {e}", p.display()))),
+        }
+    }
+
+    fn enroll_thunderbolt(&mut self, sysfs_path: &str, key: &ThunderboltKey) -> Result<(), SysFsError> {
+        let dir = self.thunderbolt_device_dir(sysfs_path)?;
+        if fs::symlink_metadata(dir.join("key")).is_err() {
+            return Err(SysFsError::InvalidDevice(format!(
+                "{sysfs_path}: device has no key attribute (no secure connect)"
+            )));
+        }
+        let mut hex = key.to_hex();
+        let res = Self::write_attr(&dir, "key", &hex);
+        hex.clear();
+        res?;
+        Self::write_attr(&dir, "authorized", "1")
     }
 }
 
@@ -413,6 +463,33 @@ mod tests {
         assert!(fs_.authorize_thunderbolt(&format!("{base}/0-3"), false).is_err());
         assert!(fs_.deauthorize_thunderbolt("/devices/pci0000:00/0000:00:0d.2/domain0").is_err());
         assert!(fs_.authorize_thunderbolt("/devices/../x", false).is_err());
+    }
+
+    #[test]
+    fn enroll_and_challenge_write_key_then_authorized() {
+        let t = TempDir::new("secure");
+        fake_sysfs(&t.0, "secure", false);
+        let mut fs_ = LinuxSysFs::new(&t.0);
+        let base = "/devices/pci0000:00/0000:00:0d.2/domain0/0-0";
+        let child = t.0.join("devices/pci0000:00/0000:00:0d.2/domain0/0-0/0-1/0-301");
+        let key = ThunderboltKey::from_bytes([0xab; 32]);
+
+        fs::write(child.join("authorized"), "0\n").unwrap();
+        fs_.enroll_thunderbolt(&format!("{base}/0-1/0-301"), &key).unwrap();
+        assert_eq!(fs::read_to_string(child.join("key")).unwrap(), "ab".repeat(32));
+        assert!(fs::read_to_string(child.join("authorized")).unwrap().starts_with('1'));
+
+        fs::write(child.join("authorized"), "0\n").unwrap();
+        assert_eq!(
+            fs_.challenge_thunderbolt(&format!("{base}/0-1/0-301"), &key).unwrap(),
+            ChallengeResult::Accepted
+        );
+        assert!(fs::read_to_string(child.join("authorized")).unwrap().starts_with('2'));
+
+        // 0-1 has no key attribute: refused, nothing written.
+        assert!(fs_.enroll_thunderbolt(&format!("{base}/0-1"), &key).is_err());
+        assert!(fs_.challenge_thunderbolt(&format!("{base}/0-1"), &key).is_err());
+        assert!(!t.0.join("devices/pci0000:00/0000:00:0d.2/domain0/0-0/0-1/key").exists());
     }
 
     #[test]

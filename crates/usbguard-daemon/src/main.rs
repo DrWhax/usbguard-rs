@@ -16,11 +16,13 @@ use usbguard_core::audit::PeerIdentity;
 use usbguard_daemon::control::ControlMode;
 use usbguard_daemon::varlink_server::VarlinkAcl;
 use usbguard_sysfs::policy_fs::{PolicyLoadOptions, load_policy_path};
+use usbguard_sysfs::tb_keys::FileKeyStore;
 
 struct CliConfig {
     mode: ControlMode,
     policy_path: PathBuf,
     sysfs_root: PathBuf,
+    state_dir: PathBuf,
     varlink_socket: Option<PathBuf>,
     varlink_acl: VarlinkAcl,
     check_permissions: bool,
@@ -34,6 +36,7 @@ fn main() -> ExitCode {
         mode: ControlMode::Headless,
         policy_path: PathBuf::from("/etc/usbguard-rs/policy.toml"),
         sysfs_root: PathBuf::from("/sys"),
+        state_dir: PathBuf::from("/var/lib/usbguard-rs"),
         varlink_socket: None,
         varlink_acl: VarlinkAcl::default(),
         check_permissions: true,
@@ -64,6 +67,13 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 };
                 cfg.sysfs_root = PathBuf::from(p);
+            }
+            "--state-dir" => {
+                let Some(p) = args.next() else {
+                    eprintln!("error: --state-dir requires a path");
+                    return ExitCode::FAILURE;
+                };
+                cfg.state_dir = PathBuf::from(p);
             }
             "--varlink" => {
                 let Some(p) = args.next() else {
@@ -113,6 +123,7 @@ fn main() -> ExitCode {
 --allow-modify-gid <GID> Grant Varlink modify access to GID\n  \
 --policy <PATH>          Path to strict TOML policy file or directory\n  \
 --sysfs-root <PATH>      Sysfs root directory (default: /sys)\n  \
+--state-dir <PATH>       State directory for Thunderbolt keys (default: /var/lib/usbguard-rs)\n  \
 --no-check-permissions   Disable 0600/root ownership check (dev/testing only)\n  \
 --hide-pii               Redact serial numbers and device hashes from audit logs\n  \
 --dry-run                Load and validate policy, then exit without modifying /sys"
@@ -212,6 +223,7 @@ fn run_desktop_linux(
 
         let backend = LinuxSysFs::new(&cfg.sysfs_root);
         let mut rec = Reconciler::new(backend, policy, daemon_identity, cfg.hide_pii);
+        rec.set_key_store(Box::new(FileKeyStore::in_state_dir(&cfg.state_dir, cfg.check_permissions)));
         if let Err(err) = initial_enumeration(&mut rec) {
             eprintln!("error: initial sysfs enumeration failed: {err}");
             return ExitCode::FAILURE;
@@ -523,6 +535,7 @@ fn run_platform(
 
     let backend = LinuxSysFs::new(&cfg.sysfs_root);
     let mut reconciler = Reconciler::new(backend, policy, daemon_identity, cfg.hide_pii);
+    reconciler.set_key_store(Box::new(FileKeyStore::in_state_dir(&cfg.state_dir, cfg.check_permissions)));
 
     if let Err(err) = initial_enumeration(&mut reconciler) {
         eprintln!("error: initial sysfs enumeration failed: {err}");

@@ -4,7 +4,7 @@
 //! of truth. UEvents act purely as wakeup hints, and `reconcile_all()` self-heals
 //! after startup or `ENOBUFS`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
@@ -15,9 +15,11 @@ use usbguard_core::hash::DeviceHash;
 use usbguard_core::policy::{Action, InterfaceAuthorizedDefault, Policy, PolicyRule, PresentAction};
 use usbguard_sysfs::policy_fs::{PolicyLoadOptions, append_permanent_rule};
 use usbguard_core::thunderbolt::{
-    Authorized, BoltStatus, EnforceMode, KeyMode, SecurityLevel, ThunderboltDecision, ThunderboltDevice,
-    ThunderboltDomain, ThunderboltOutcome, decide_thunderbolt, parse_device_name,
+    Authorized, BoltStatus, ChallengeResult, EnforceMode, KeyMode, SecurityLevel,
+    ThunderboltDecision, ThunderboltDevice, ThunderboltDomain, ThunderboltOutcome,
+    ThunderboltPolicy, decide_thunderbolt, parse_device_name,
 };
+use usbguard_sysfs::tb_keys::{DisabledKeyStore, ThunderboltKeyStore};
 use usbguard_sysfs::{SysFsBackend, SysFsError, ThunderboltBackend};
 
 use crate::overrides::TempOverrides;
@@ -46,6 +48,13 @@ pub struct Reconciler<B: SysFsBackend + ThunderboltBackend> {
     /// Last Thunderbolt audit record per domain or device sysfs path, so that
     /// repeated passes only audit changes.
     tb_last_audit: BTreeMap<String, AuditEventKind>,
+    /// Secure-connect keys, by `unique_id`.
+    tb_keys: Box<dyn ThunderboltKeyStore>,
+    /// Devices (path, hash) that failed the key challenge while connected. They
+    /// are not challenged again until they reconnect or are enrolled again.
+    tb_challenge_failed: HashSet<(String, DeviceHash)>,
+    /// Devices (path, hash) enrolled during their current connection.
+    tb_enrolled: HashSet<(String, DeviceHash)>,
 }
 
 fn live_bolt_status() -> BoltStatus {
@@ -65,7 +74,16 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
             audit_base_seq: 0,
             bolt_probe: live_bolt_status,
             tb_last_audit: BTreeMap::new(),
+            tb_keys: Box::new(DisabledKeyStore),
+            tb_challenge_failed: HashSet::new(),
+            tb_enrolled: HashSet::new(),
         }
+    }
+
+    /// Sets the Thunderbolt key store. Until this is called, no keys exist and
+    /// none can be enrolled.
+    pub fn set_key_store(&mut self, store: Box<dyn ThunderboltKeyStore>) {
+        self.tb_keys = store;
     }
 
     /// Replaces the `boltd` detector (tests).
@@ -331,13 +349,7 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut enforced: Vec<ThunderboltDomain> = Vec::new();
         for d in domains {
-            let reason: Option<&str> = if tb.defaults.enforce == EnforceMode::Off {
-                Some("enforce = \"off\" in [thunderbolt]")
-            } else if bolt.running {
-                Some("boltd is running")
-            } else {
-                d.security.not_enforceable_reason()
-            };
+            let reason = domain_not_enforced_reason(&tb, &bolt, &d);
             let record =
                 AuditRecord::thunderbolt_domain_state(self.daemon_identity, &d, reason.map(String::from));
             self.audit_tb_change(d.sysfs_path.clone(), record);
@@ -383,6 +395,8 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
                         ThunderboltOutcome::Authorized
                             | ThunderboltOutcome::AlreadyAuthorized
                             | ThunderboltOutcome::AuthorizedWithoutKey
+                            | ThunderboltOutcome::KeyVerified
+                            | ThunderboltOutcome::KeyEnrolled
                             | ThunderboltOutcome::KeptPresent
                             | ThunderboltOutcome::RevokeUnsupported
                     ) {
@@ -406,6 +420,9 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
         }
 
         self.tb_last_audit.retain(|k, _| seen.contains(k));
+        // Unplugged (or no longer enforced) devices start over on reconnect.
+        self.tb_challenge_failed.retain(|(p, _)| seen.contains(p));
+        self.tb_enrolled.retain(|(p, _)| seen.contains(p));
         if failures.is_empty() {
             Ok(())
         } else {
@@ -433,19 +450,42 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
                 let without_required_key = domain.security == SecurityLevel::Secure
                     && decision.key == KeyMode::Required
                     && dev.authorized == Authorized::Yes;
-                return Ok(if without_required_key {
-                    ThunderboltOutcome::AuthorizedWithoutKey
-                } else {
+                return Ok(if !without_required_key {
                     ThunderboltOutcome::AlreadyAuthorized
+                } else if self.tb_enrolled.contains(&(dev.sysfs_path.clone(), dev.hash)) {
+                    // Enrollment writes authorized = 1, not 2.
+                    ThunderboltOutcome::KeyEnrolled
+                } else {
+                    ThunderboltOutcome::AuthorizedWithoutKey
                 });
             }
             if !parent_ok {
                 return Ok(ThunderboltOutcome::ParentNotAuthorized);
             }
             match (domain.security, decision.key) {
-                // Key enrollment and challenge are not implemented yet: a rule that
-                // requires a key cannot be satisfied, so the device stays blocked.
-                (SecurityLevel::Secure, KeyMode::Required) => Ok(ThunderboltOutcome::KeyMissing),
+                (SecurityLevel::Secure, KeyMode::Required) => {
+                    let id = (dev.sysfs_path.clone(), dev.hash);
+                    if self.tb_challenge_failed.contains(&id) {
+                        return Ok(ThunderboltOutcome::ChallengeFailed);
+                    }
+                    if !dev.key_supported {
+                        return Ok(ThunderboltOutcome::KeyMissing);
+                    }
+                    // Policy rules never enroll: without a stored key the device
+                    // stays blocked until someone enrolls it interactively.
+                    let Some(key) = self.tb_keys.load(&dev.unique_id)? else {
+                        return Ok(ThunderboltOutcome::KeyMissing);
+                    };
+                    match self.backend.challenge_thunderbolt(&dev.sysfs_path, &key)? {
+                        ChallengeResult::Accepted => Ok(ThunderboltOutcome::KeyVerified),
+                        ChallengeResult::Rejected => {
+                            // Final for this connection: never fall back to
+                            // authorized = 1 or to a new enrollment.
+                            self.tb_challenge_failed.insert(id);
+                            Ok(ThunderboltOutcome::ChallengeFailed)
+                        }
+                    }
+                }
                 (SecurityLevel::Secure, KeyMode::None) => {
                     self.backend.authorize_thunderbolt(&dev.sysfs_path, true)?;
                     Ok(ThunderboltOutcome::Authorized)
@@ -462,6 +502,93 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
             Ok(ThunderboltOutcome::Deauthorized)
         } else {
             Ok(ThunderboltOutcome::RevokeUnsupported)
+        }
+    }
+
+    /// Interactive secure-connect enrollment for the device with `hash`.
+    ///
+    /// Requirements: the device is on an enforced `secure` domain, is not
+    /// authorized, supports secure connect, its parent is authorized, and the
+    /// policy allows it with `key = "required"`. A new random key is stored first,
+    /// then written to the device with `authorized = 1`. If the device write
+    /// fails, the previous key (or none) is restored. Returns the `unique_id`.
+    pub fn enroll_thunderbolt(&mut self, actor: PeerIdentity, hash: DeviceHash) -> Result<String, String> {
+        let tb = self.policy.thunderbolt.clone();
+        let bolt = (self.bolt_probe)();
+        let domains = self.backend.list_thunderbolt_domains().map_err(|e| e.to_string())?;
+        let paths = self.backend.list_thunderbolt_device_paths().map_err(|e| e.to_string())?;
+        let dev = paths
+            .iter()
+            .filter_map(|p| self.backend.read_thunderbolt_device(p).ok())
+            .find(|d| d.hash == hash)
+            .ok_or_else(|| format!("no attached Thunderbolt device matches {hash}"))?;
+        let domain = domains
+            .iter()
+            .find(|d| dev.sysfs_path.starts_with(&format!("{}/", d.sysfs_path)))
+            .ok_or_else(|| String::from("device is not under a known Thunderbolt domain"))?;
+        if let Some(reason) = domain_not_enforced_reason(&tb, &bolt, domain) {
+            return Err(format!("{}: not enforced ({reason})", domain.name));
+        }
+        if domain.security != SecurityLevel::Secure {
+            return Err(format!(
+                "{}: security level is {}; keys are used only at level secure",
+                domain.name, domain.security
+            ));
+        }
+        if dev.authorized.is_authorized() {
+            return Err(String::from(
+                "device is already authorized; the kernel accepts a new key only before authorization (reconnect it first)",
+            ));
+        }
+        if !dev.key_supported {
+            return Err(String::from("device does not support secure connect"));
+        }
+        let decision = decide_thunderbolt(&tb, &dev);
+        if decision.action != Action::Allow || decision.key != KeyMode::Required {
+            return Err(String::from(
+                "the policy must allow this device with key = \"required\" before it can be enrolled",
+            ));
+        }
+        if !self.tb_parent_authorized(&dev.sysfs_path, &paths) {
+            return Err(String::from("the device's parent is not authorized"));
+        }
+
+        let previous = self.tb_keys.load(&dev.unique_id).map_err(|e| e.to_string())?;
+        let key = self.tb_keys.generate().map_err(|e| e.to_string())?;
+        self.tb_keys.store(&dev.unique_id, &key).map_err(|e| e.to_string())?;
+        if let Err(err) = self.backend.enroll_thunderbolt(&dev.sysfs_path, &key) {
+            let restored = match &previous {
+                Some(old) => self.tb_keys.store(&dev.unique_id, old),
+                None => self.tb_keys.remove(&dev.unique_id).map(|_| ()),
+            };
+            let note = match restored {
+                Ok(()) => String::new(),
+                Err(e) => format!(" (restoring the previous key also failed: {e})"),
+            };
+            return Err(format!("enrollment failed: {err}{note}"));
+        }
+        let id = (dev.sysfs_path.clone(), dev.hash);
+        self.tb_challenge_failed.remove(&id);
+        self.tb_enrolled.insert(id);
+        self.push_audit(AuditRecord::thunderbolt_key_enrolled(actor, &dev, self.hide_pii));
+        // Children may now be authorized; the pass also records key_enrolled.
+        let _ = self.reconcile_thunderbolt(ReconcileMode::Runtime);
+        Ok(dev.unique_id)
+    }
+
+    /// Parent is the host router, or an authorized device.
+    fn tb_parent_authorized(&self, path: &str, paths: &[String]) -> bool {
+        let Some((parent, _)) = path.rsplit_once('/') else {
+            return false;
+        };
+        match parse_device_name(parent.rsplit('/').next().unwrap_or_default()) {
+            Some((_, 0)) => true,
+            Some(_) => paths.iter().any(|p| p == parent)
+                && self
+                    .backend
+                    .read_thunderbolt_device(parent)
+                    .is_ok_and(|d| d.authorized.is_authorized()),
+            None => false,
         }
     }
 
@@ -564,12 +691,29 @@ fn parent_is_authorized(path: &str, authorized: &BTreeSet<String>) -> bool {
     }
 }
 
+/// Why the daemon does not enforce policy on `d`, or `None` when it does.
+fn domain_not_enforced_reason(
+    tb: &ThunderboltPolicy,
+    bolt: &BoltStatus,
+    d: &ThunderboltDomain,
+) -> Option<&'static str> {
+    if tb.defaults.enforce == EnforceMode::Off {
+        Some("enforce = \"off\" in [thunderbolt]")
+    } else if bolt.running {
+        Some("boltd is running")
+    } else {
+        d.security.not_enforceable_reason()
+    }
+}
+
 /// Collapses "just written" outcomes into the state they produce, for audit dedup.
 fn normalize_tb_kind(kind: &AuditEventKind) -> AuditEventKind {
     let mut k = kind.clone();
     if let AuditEventKind::ThunderboltEvaluated { outcome, .. } = &mut k {
         *outcome = match *outcome {
-            ThunderboltOutcome::Authorized => ThunderboltOutcome::AlreadyAuthorized,
+            ThunderboltOutcome::Authorized
+            | ThunderboltOutcome::KeyVerified
+            | ThunderboltOutcome::KeyEnrolled => ThunderboltOutcome::AlreadyAuthorized,
             ThunderboltOutcome::Deauthorized => ThunderboltOutcome::Blocked,
             other => other,
         };
@@ -1015,8 +1159,9 @@ mod tests {
         use usbguard_core::decision::DecisionSource;
         use usbguard_core::thunderbolt::{
             BoltStatus, EnforceMode, KeyMode, RawThunderboltDevice, RawThunderboltDomain,
-            ThunderboltOutcome, ThunderboltPolicy, ThunderboltRule,
+            ThunderboltKey, ThunderboltOutcome, ThunderboltPolicy, ThunderboltRule,
         };
+        use usbguard_sysfs::mock::MemoryKeyStore;
 
         use super::*;
 
@@ -1251,7 +1396,7 @@ mod tests {
 
         #[test]
         fn secure_level_key_handling() {
-            // key = "required": no key store yet, so the device stays blocked.
+            // key = "required" with no stored key (default store holds none): blocked.
             let m = mock("secure", false, &[tb_dev(DOCK, DOCK_UUID, "0", true)]);
             let mut r = rec(m, policy(vec![allow("dock", DOCK_UUID, KeyMode::Required)]));
             r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
@@ -1292,6 +1437,202 @@ mod tests {
             let mut r = rec(m, policy(vec![allow("dock", DOCK_UUID, KeyMode::None)]));
             r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
             assert_eq!(outcomes(&r), vec![(DOCK.to_owned(), ThunderboltOutcome::AlreadyAuthorized)]);
+        }
+
+        fn secure_rec(devices: &[RawThunderboltDevice], rules: Vec<ThunderboltRule>) -> Reconciler<MockSysFs> {
+            let mut r = rec(mock("secure", false, devices), policy(rules));
+            r.set_key_store(Box::new(MemoryKeyStore::default()));
+            r
+        }
+
+        fn hash_of(r: &Reconciler<MockSysFs>, path: &str) -> DeviceHash {
+            r.backend().read_thunderbolt_device(path).unwrap().hash
+        }
+
+        fn unplug(r: &mut Reconciler<MockSysFs>, path: &str) -> RawThunderboltDevice {
+            let raw = r.backend.tb_devices.remove(path).unwrap();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+            raw
+        }
+
+        fn replug(r: &mut Reconciler<MockSysFs>, mut raw: RawThunderboltDevice) {
+            raw.authorized = String::from("0");
+            r.backend.tb_devices.insert(raw.sysfs_path.clone(), raw);
+            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+        }
+
+        #[test]
+        fn enroll_then_reconnect_verifies_key() {
+            let mut r = secure_rec(
+                &[tb_dev(DOCK, DOCK_UUID, "0", true)],
+                vec![allow("dock", DOCK_UUID, KeyMode::Required)],
+            );
+            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+            assert_eq!(outcomes(&r), vec![(DOCK.to_owned(), ThunderboltOutcome::KeyMissing)]);
+
+            let h = hash_of(&r, DOCK);
+            assert_eq!(r.enroll_thunderbolt(actor(), h).unwrap(), DOCK_UUID);
+            assert_eq!(authorized(&r, DOCK), "1");
+            assert!(r.tb_keys.load(DOCK_UUID).unwrap().is_some());
+            assert_eq!(r.backend().tb_device_keys.get(DOCK), r.tb_keys.load(DOCK_UUID).unwrap().as_ref());
+            assert!(r
+                .audit_log()
+                .iter()
+                .any(|a| matches!(&a.kind, AuditEventKind::ThunderboltKeyEnrolled { .. })));
+            assert_eq!(outcomes(&r).last().unwrap().1, ThunderboltOutcome::KeyEnrolled);
+
+            // Further passes: no new writes, no new records.
+            let (n_audit, n_writes) = (r.audit_log().len(), r.backend().tb_writes.len());
+            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+            assert_eq!((r.audit_log().len(), r.backend().tb_writes.len()), (n_audit, n_writes));
+
+            // Reconnect: challenged with the stored key and authorized with 2.
+            let raw = unplug(&mut r, DOCK);
+            replug(&mut r, raw);
+            assert_eq!(authorized(&r, DOCK), "2");
+            assert_eq!(outcomes(&r).last().unwrap().1, ThunderboltOutcome::KeyVerified);
+            assert_eq!(r.backend().tb_writes.last().unwrap().2, "2");
+        }
+
+        #[test]
+        fn cloned_uuid_fails_challenge_once_and_is_never_authorized() {
+            let mut r = secure_rec(
+                &[tb_dev(DOCK, DOCK_UUID, "0", true)],
+                vec![allow("dock", DOCK_UUID, KeyMode::Required)],
+            );
+            r.enroll_thunderbolt(actor(), hash_of(&r, DOCK)).unwrap();
+            let raw = unplug(&mut r, DOCK);
+
+            // A different physical device reporting the same identity: its NVM
+            // does not hold the key.
+            r.backend.tb_device_keys.remove(DOCK);
+            let writes_before = r.backend().tb_writes.len();
+            replug(&mut r, raw.clone());
+            assert_eq!(authorized(&r, DOCK), "0");
+            assert_eq!(outcomes(&r).last().unwrap().1, ThunderboltOutcome::ChallengeFailed);
+            let challenge_writes = r.backend().tb_writes.len() - writes_before;
+            assert_eq!(challenge_writes, 2, "key + authorized=2, nothing else");
+            assert!(r.backend().tb_writes.iter().skip(writes_before).all(|w| w.2 != "1"));
+
+            // Not retried while it stays connected (e.g. on later uevents).
+            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+            r.reconcile_all(ReconcileMode::Runtime, Instant::now()).unwrap();
+            assert_eq!(r.backend().tb_writes.len(), writes_before + challenge_writes);
+            assert_eq!(authorized(&r, DOCK), "0");
+
+            // Reconnecting challenges again.
+            let raw = unplug(&mut r, DOCK);
+            replug(&mut r, raw);
+            assert_eq!(r.backend().tb_writes.len(), writes_before + 2 * challenge_writes);
+        }
+
+        #[test]
+        fn forgotten_key_keeps_device_blocked() {
+            let mut r = secure_rec(
+                &[tb_dev(DOCK, DOCK_UUID, "0", true)],
+                vec![allow("dock", DOCK_UUID, KeyMode::Required)],
+            );
+            r.enroll_thunderbolt(actor(), hash_of(&r, DOCK)).unwrap();
+            let raw = unplug(&mut r, DOCK);
+            assert!(r.tb_keys.remove(DOCK_UUID).unwrap());
+            replug(&mut r, raw);
+            assert_eq!(authorized(&r, DOCK), "0");
+            assert_eq!(outcomes(&r).last().unwrap().1, ThunderboltOutcome::KeyMissing);
+        }
+
+        #[test]
+        fn enrollment_preconditions() {
+            let rules = || vec![allow("dock", DOCK_UUID, KeyMode::Required)];
+
+            // Level user: no keys.
+            let mut r = rec(mock("user", false, &[tb_dev(DOCK, DOCK_UUID, "0", true)]), policy(rules()));
+            r.set_key_store(Box::new(MemoryKeyStore::default()));
+            let h = hash_of(&r, DOCK);
+            assert!(r.enroll_thunderbolt(actor(), h).is_err());
+
+            // Already authorized.
+            let mut r = secure_rec(&[tb_dev(DOCK, DOCK_UUID, "1", true)], rules());
+            let h = hash_of(&r, DOCK);
+            assert!(r.enroll_thunderbolt(actor(), h).is_err());
+
+            // Policy does not allow it, or allows it without a key.
+            let mut r = secure_rec(&[tb_dev(DOCK, DOCK_UUID, "0", true)], vec![]);
+            let h = hash_of(&r, DOCK);
+            assert!(r.enroll_thunderbolt(actor(), h).is_err());
+            let mut r = secure_rec(
+                &[tb_dev(DOCK, DOCK_UUID, "0", true)],
+                vec![allow("dock", DOCK_UUID, KeyMode::None)],
+            );
+            let h = hash_of(&r, DOCK);
+            assert!(r.enroll_thunderbolt(actor(), h).is_err());
+
+            // No secure connect support.
+            let mut r = secure_rec(&[tb_dev(DOCK, DOCK_UUID, "0", false)], rules());
+            let h = hash_of(&r, DOCK);
+            assert!(r.enroll_thunderbolt(actor(), h).is_err());
+
+            // Parent not authorized.
+            let mut r = secure_rec(
+                &[tb_dev(DOCK, DOCK_UUID, "0", true), tb_dev(CHILD, CHILD_UUID, "0", true)],
+                vec![allow("child", CHILD_UUID, KeyMode::Required)],
+            );
+            let h = hash_of(&r, CHILD);
+            assert!(r.enroll_thunderbolt(actor(), h).is_err());
+
+            // boltd running.
+            let mut r = secure_rec(&[tb_dev(DOCK, DOCK_UUID, "0", true)], rules());
+            r.set_bolt_probe(bolt_running);
+            let h = hash_of(&r, DOCK);
+            assert!(r.enroll_thunderbolt(actor(), h).is_err());
+
+            // Default store (not configured): refuses to store.
+            let mut r = rec(mock("secure", false, &[tb_dev(DOCK, DOCK_UUID, "0", true)]), policy(rules()));
+            let h = hash_of(&r, DOCK);
+            assert!(r.enroll_thunderbolt(actor(), h).is_err());
+
+            // None of these wrote anything.
+            assert!(r.backend().tb_writes.is_empty());
+        }
+
+        #[test]
+        fn failed_enrollment_restores_previous_key() {
+            let mut r = secure_rec(
+                &[tb_dev(DOCK, DOCK_UUID, "0", true)],
+                vec![allow("dock", DOCK_UUID, KeyMode::Required)],
+            );
+            let old = ThunderboltKey::from_bytes([0x5a; 32]);
+            r.tb_keys.store(DOCK_UUID, &old).unwrap();
+            // The device does not hold `old`, so the pass fails the challenge...
+            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+            assert_eq!(outcomes(&r).last().unwrap().1, ThunderboltOutcome::ChallengeFailed);
+
+            // ...and a re-enrollment whose device write fails keeps the old key.
+            r.backend.tb_fail_writes.insert(DOCK.to_owned());
+            assert!(r.enroll_thunderbolt(actor(), hash_of(&r, DOCK)).is_err());
+            assert_eq!(r.tb_keys.load(DOCK_UUID).unwrap(), Some(old));
+            assert_eq!(authorized(&r, DOCK), "0");
+
+            // Re-enrollment that succeeds replaces the key and clears the failure.
+            r.backend.tb_fail_writes.clear();
+            r.enroll_thunderbolt(actor(), hash_of(&r, DOCK)).unwrap();
+            assert_eq!(authorized(&r, DOCK), "1");
+            assert_ne!(r.tb_keys.load(DOCK_UUID).unwrap(), Some(ThunderboltKey::from_bytes([0x5a; 32])));
+        }
+
+        #[test]
+        fn key_material_never_reaches_audit_or_logs() {
+            let mut r = secure_rec(
+                &[tb_dev(DOCK, DOCK_UUID, "0", true)],
+                vec![allow("dock", DOCK_UUID, KeyMode::Required)],
+            );
+            r.enroll_thunderbolt(actor(), hash_of(&r, DOCK)).unwrap();
+            let raw = unplug(&mut r, DOCK);
+            replug(&mut r, raw);
+            let hex = r.tb_keys.load(DOCK_UUID).unwrap().unwrap().to_hex();
+            for a in r.audit_log() {
+                assert!(!a.to_json_line().contains(&hex));
+            }
+            assert!(r.backend().tb_writes.iter().all(|w| !w.2.contains(&hex)));
         }
 
         #[test]

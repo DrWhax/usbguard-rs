@@ -132,6 +132,16 @@ pub fn encode_journald_payload(record: &AuditRecord) -> Vec<u8> {
             push_field(&mut buf, "USBGUARD_SOURCE", &format!("{source:?}"));
             push_field(&mut buf, "USBGUARD_TB_OUTCOME", outcome.as_str());
         }
+        AuditEventKind::ThunderboltKeyEnrolled {
+            sysfs_path,
+            unique_id,
+            hash,
+        } => {
+            push_field(&mut buf, "USBGUARD_EVENT", "thunderbolt_key_enrolled");
+            push_field(&mut buf, "USBGUARD_SYSFS_PATH", sysfs_path);
+            push_field(&mut buf, "USBGUARD_TB_UNIQUE_ID", unique_id);
+            push_field(&mut buf, "USBGUARD_DEVICE_HASH", hash);
+        }
         AuditEventKind::ThunderboltError { sysfs_path, error } => {
             push_field(&mut buf, "USBGUARD_EVENT", "thunderbolt_error");
             push_field(&mut buf, "USBGUARD_SYSFS_PATH", sysfs_path);

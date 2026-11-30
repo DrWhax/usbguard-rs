@@ -8,10 +8,11 @@ use usbguard_core::decision::DeviceDecision;
 use usbguard_core::device::{DeviceSnapshot, RawSysFsDeviceData};
 use usbguard_core::policy::{Action, ControllerAuthorizedDefault, InterfaceAuthorizedDefault};
 use usbguard_core::thunderbolt::{
-    RawThunderboltDevice, RawThunderboltDomain, ThunderboltDevice, ThunderboltDomain, parse_device_name,
+    ChallengeResult, RawThunderboltDevice, TB_KEY_LEN, ThunderboltKey, RawThunderboltDomain, ThunderboltDevice, ThunderboltDomain, parse_device_name,
     route_depth,
 };
 
+use crate::tb_keys::ThunderboltKeyStore;
 use crate::{SysFsBackend, SysFsError, ThunderboltBackend};
 
 #[derive(Debug, Clone)]
@@ -33,6 +34,9 @@ pub struct MockSysFs {
     pub tb_writes: Vec<(String, String, String)>,
     /// Writes to these paths fail with `SysFsError::Io`.
     pub tb_fail_writes: std::collections::BTreeSet<String>,
+    /// Keys stored in each device's NVM (by sysfs path), as enrollment leaves them.
+    /// A challenge passes only when the written key equals the stored one.
+    pub tb_device_keys: BTreeMap<String, ThunderboltKey>,
 }
 
 impl MockSysFs {
@@ -219,9 +223,87 @@ impl ThunderboltBackend for MockSysFs {
             .push((sysfs_path.to_owned(), "authorized".into(), "0".into()));
         Ok(())
     }
+
+    fn challenge_thunderbolt(
+        &mut self,
+        sysfs_path: &str,
+        key: &ThunderboltKey,
+    ) -> Result<ChallengeResult, SysFsError> {
+        self.check_tb_writable(sysfs_path)?;
+        let has_key_attr = self
+            .tb_devices
+            .get(sysfs_path)
+            .ok_or_else(|| SysFsError::NotFound(sysfs_path.to_owned()))?
+            .key_attr_present;
+        if !has_key_attr {
+            return Err(SysFsError::InvalidDevice(format!("{sysfs_path}: no key attribute")));
+        }
+        self.log_key_write(sysfs_path);
+        self.tb_writes
+            .push((sysfs_path.to_owned(), "authorized".into(), "2".into()));
+        if self.tb_device_keys.get(sysfs_path) != Some(key) {
+            return Ok(ChallengeResult::Rejected);
+        }
+        if let Some(raw) = self.tb_devices.get_mut(sysfs_path) {
+            raw.authorized = String::from("2");
+        }
+        Ok(ChallengeResult::Accepted)
+    }
+
+    fn enroll_thunderbolt(&mut self, sysfs_path: &str, key: &ThunderboltKey) -> Result<(), SysFsError> {
+        self.check_tb_writable(sysfs_path)?;
+        let raw = self
+            .tb_devices
+            .get_mut(sysfs_path)
+            .ok_or_else(|| SysFsError::NotFound(sysfs_path.to_owned()))?;
+        if !raw.key_attr_present {
+            return Err(SysFsError::InvalidDevice(format!("{sysfs_path}: no key attribute")));
+        }
+        raw.authorized = String::from("1");
+        self.tb_device_keys.insert(sysfs_path.to_owned(), key.clone());
+        self.log_key_write(sysfs_path);
+        self.tb_writes
+            .push((sysfs_path.to_owned(), "authorized".into(), "1".into()));
+        Ok(())
+    }
+}
+
+/// In-memory key store with deterministic keys, for tests.
+#[derive(Debug, Default)]
+pub struct MemoryKeyStore {
+    pub keys: BTreeMap<String, ThunderboltKey>,
+    /// `store` fails when set.
+    pub fail_store: bool,
+    counter: u8,
+}
+
+impl ThunderboltKeyStore for MemoryKeyStore {
+    fn load(&self, unique_id: &str) -> Result<Option<ThunderboltKey>, SysFsError> {
+        Ok(self.keys.get(&unique_id.to_ascii_lowercase()).cloned())
+    }
+    fn store(&mut self, unique_id: &str, key: &ThunderboltKey) -> Result<(), SysFsError> {
+        if self.fail_store {
+            return Err(SysFsError::Io(String::from("injected key store failure")));
+        }
+        self.keys.insert(unique_id.to_ascii_lowercase(), key.clone());
+        Ok(())
+    }
+    fn remove(&mut self, unique_id: &str) -> Result<bool, SysFsError> {
+        Ok(self.keys.remove(&unique_id.to_ascii_lowercase()).is_some())
+    }
+    fn generate(&mut self) -> Result<ThunderboltKey, SysFsError> {
+        self.counter = self.counter.wrapping_add(1);
+        Ok(ThunderboltKey::from_bytes([self.counter; TB_KEY_LEN]))
+    }
 }
 
 impl MockSysFs {
+    /// Key material is never logged: key writes are recorded as `"<key>"`.
+    fn log_key_write(&mut self, sysfs_path: &str) {
+        self.tb_writes
+            .push((sysfs_path.to_owned(), "key".into(), "<key>".into()));
+    }
+
     fn check_tb_writable(&self, sysfs_path: &str) -> Result<(), SysFsError> {
         if self.tb_fail_writes.contains(sysfs_path) {
             return Err(SysFsError::Io(format!("{sysfs_path}: injected write failure")));

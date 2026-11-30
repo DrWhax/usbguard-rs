@@ -157,7 +157,7 @@ Every key that a rule sets must match the device.
 | `unique_id` | UUID | Matches the device's `unique_id` (case-insensitive). The device reports this value itself, so a device can copy it. |
 | `vendor_id`, `device_id` | 4 hex digits | Match the Thunderbolt vendor and device IDs. A device that does not report an ID never matches a rule that sets it. |
 | `vendor_name`, `device_name` | String | Exact match. |
-| `key` | `"required"`, `"none"` | `allow` rules only. Applies on `secure` domains. `"required"` (default) authorizes only after the device passes a key challenge. Key enrollment is not implemented yet, so a `"required"` device on a `secure` domain stays blocked. `"none"` authorizes without a key. A device that is already authorized without a key (usually by the firmware at boot) stays authorized and is audited as `authorized_without_key`. |
+| `key` | `"required"`, `"none"` | `allow` rules only. Applies on `secure` domains. `"required"` (default) authorizes only after the device passes a key challenge with the key stored for it. A device without a stored key stays blocked (`key_missing`) until it is enrolled interactively; rules never enroll keys. A device that fails the challenge stays blocked until it is reconnected. `"none"` authorizes without a key. A device that is already authorized without a key (usually by the firmware at boot) stays authorized and is audited as `authorized_without_key`. |
 
 `usbguard-cli validate` warns about an `allow` rule without `unique_id`, and about `key = "none"`.
 

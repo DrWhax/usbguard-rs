@@ -634,6 +634,13 @@ pub enum ThunderboltOutcome {
     ParentNotAuthorized,
     /// Authorized before the daemon started and `present_device_action = "keep"`.
     KeptPresent,
+    /// Wrote the stored key and `authorized = 2`; the device passed the challenge.
+    KeyVerified,
+    /// The device failed the key challenge. Not retried until it is reconnected
+    /// or enrolled again.
+    ChallengeFailed,
+    /// Authorized by an interactive enrollment during this connection.
+    KeyEnrolled,
 }
 
 impl ThunderboltOutcome {
@@ -649,8 +656,74 @@ impl ThunderboltOutcome {
             Self::KeyMissing => "key_missing",
             Self::ParentNotAuthorized => "parent_not_authorized",
             Self::KeptPresent => "kept_present",
+            Self::KeyVerified => "key_verified",
+            Self::ChallengeFailed => "challenge_failed",
+            Self::KeyEnrolled => "key_enrolled",
         }
     }
+}
+
+/// Length of a Thunderbolt secure-connect key in bytes.
+pub const TB_KEY_LEN: usize = 32;
+
+/// A 32-byte secure-connect key. `Debug` never prints it, and the bytes are
+/// overwritten on drop (best effort: copies made by the allocator or by hex
+/// conversion are not tracked).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ThunderboltKey([u8; TB_KEY_LEN]);
+
+impl ThunderboltKey {
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; TB_KEY_LEN]) -> Self {
+        Self(bytes)
+    }
+
+    /// Parses exactly 64 hex digits, optionally followed by one `\n`.
+    #[must_use]
+    pub fn parse_hex(s: &str) -> Option<Self> {
+        let hex = s.strip_suffix('\n').unwrap_or(s);
+        if hex.len() != TB_KEY_LEN.saturating_mul(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut out = [0u8; TB_KEY_LEN];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let start = i.checked_mul(2)?;
+            let pair = hex.get(start..start.checked_add(2)?)?;
+            *slot = u8::from_str_radix(pair, 16).ok()?;
+        }
+        Some(Self(out))
+    }
+
+    /// 64 lowercase hex digits, the format of the sysfs `key` attribute.
+    #[must_use]
+    pub fn to_hex(&self) -> String {
+        use fmt::Write as _;
+        let mut out = String::with_capacity(TB_KEY_LEN.saturating_mul(2));
+        for b in self.0 {
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+}
+
+impl fmt::Debug for ThunderboltKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ThunderboltKey(<redacted>)")
+    }
+}
+
+impl Drop for ThunderboltKey {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
+
+/// Result of writing a stored key and `authorized = 2`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChallengeResult {
+    Accepted,
+    /// The kernel rejected the device's answer (`EKEYREJECTED`).
+    Rejected,
 }
 
 /// First matching rule wins; no match blocks. Never returns `Reject`.
@@ -800,6 +873,25 @@ mod tests {
             ThunderboltDevice::from_raw(zero).unwrap().hash,
             ThunderboltDevice::from_raw(missing).unwrap().hash
         );
+    }
+
+    #[test]
+    fn key_hex_roundtrip_and_redacted_debug() {
+        let mut bytes = [0u8; TB_KEY_LEN];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = u8::try_from(i).unwrap().wrapping_mul(7);
+        }
+        let k = ThunderboltKey::from_bytes(bytes);
+        let hex = k.to_hex();
+        assert_eq!(hex.len(), 64);
+        assert_eq!(ThunderboltKey::parse_hex(&hex), Some(k.clone()));
+        assert_eq!(ThunderboltKey::parse_hex(&format!("{hex}\n")), Some(k.clone()));
+        assert_eq!(ThunderboltKey::parse_hex(&hex.to_uppercase()), Some(k.clone()));
+        assert!(!format!("{k:?}").contains(&hex[..8]));
+
+        for bad in ["", "00", &hex[..63], &format!("{hex}0"), &format!("{hex}\n\n"), &format!("{}g", &hex[..63])] {
+            assert!(ThunderboltKey::parse_hex(bad).is_none(), "{bad:?}");
+        }
     }
 
     #[test]

@@ -57,7 +57,8 @@ explain         <policy.toml|dir> --id VVVV:PPPP [--interfaces cc:ss:pp,...] [--
 inspect         [--descriptor <file> --name S --serial S]\n                                                     Inspect Linux /sys USB devices or parse raw descriptor binary\n  \
 inspect-hid     <report_descriptor_file>             Parse HID 1.11 Report Descriptor for Keyboard/Mouse usages\n  \
 ctl             --socket <path> <list-devices|list-rules|audit-log|reload|override <hash> <allow|block|reject> <ttl> [reason]|allow-permanent <hash> [--with-port]>\n                                                     Send a Varlink RPC request to usbguard-daemon\n  \
-thunderbolt     list [--sysfs-root P]                List Thunderbolt/USB4 domains and devices, and check the host setup\n  \
+thunderbolt     list [--sysfs-root P] [--state-dir P]  List Thunderbolt/USB4 domains and devices, and check the host setup\n  \
+thunderbolt     forget <unique_id> [--state-dir P]   Delete a device's stored secure-connect key (it must be enrolled again)\n  \
 version                                              Show version"
     );
 }
@@ -621,30 +622,56 @@ fn cmd_thunderbolt(args: &[String]) -> ExitCode {
     use usbguard_sysfs::ThunderboltBackend;
     use usbguard_sysfs::linux::LinuxSysFs;
 
+    use usbguard_sysfs::tb_keys::{FileKeyStore, ThunderboltKeyStore};
+
+    const USAGE: &str = "usage: usbguard-cli thunderbolt list [--sysfs-root P] [--state-dir P]\n       \
+usbguard-cli thunderbolt forget <unique_id> [--state-dir P]";
     let mut sysfs_root = String::from("/sys");
-    match args.first().map(String::as_str) {
-        Some("list") => {}
+    let mut state_dir = String::from("/var/lib/usbguard-rs");
+    let (cmd, mut i) = match args.first().map(String::as_str) {
+        Some("list") => ("list", 1usize),
+        Some("forget") => ("forget", 2usize),
         _ => {
-            eprintln!("usage: usbguard-cli thunderbolt list [--sysfs-root P]");
+            eprintln!("{USAGE}");
             return ExitCode::FAILURE;
         }
-    }
-    let mut i = 1usize;
+    };
     while let Some(arg) = args.get(i) {
-        match arg.as_str() {
-            "--sysfs-root" => {
-                let Some(v) = args.get(i.saturating_add(1)) else {
-                    eprintln!("error: --sysfs-root requires a path");
-                    return ExitCode::FAILURE;
-                };
-                sysfs_root = v.clone();
-                i = i.saturating_add(2);
-            }
-            other => {
-                eprintln!("error: unknown option '{other}'");
+        let value = args.get(i.saturating_add(1)).cloned();
+        match (arg.as_str(), value) {
+            ("--sysfs-root", Some(v)) => sysfs_root = v,
+            ("--state-dir", Some(v)) => state_dir = v,
+            (other, _) => {
+                eprintln!("error: unknown or incomplete option '{other}'\n{USAGE}");
                 return ExitCode::FAILURE;
             }
         }
+        i = i.saturating_add(2);
+    }
+    let keys = FileKeyStore::in_state_dir(Path::new(&state_dir), true);
+
+    if cmd == "forget" {
+        let Some(unique_id) = args.get(1) else {
+            eprintln!("{USAGE}");
+            return ExitCode::FAILURE;
+        };
+        let mut keys = keys;
+        return match keys.remove(unique_id) {
+            Ok(true) => {
+                println!(
+                    "deleted the key for {unique_id}. The device stays blocked on secure domains until it is enrolled again."
+                );
+                ExitCode::SUCCESS
+            }
+            Ok(false) => {
+                println!("no key stored for {unique_id}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     let sysfs = LinuxSysFs::new(&sysfs_root);
@@ -697,7 +724,7 @@ fn cmd_thunderbolt(args: &[String]) -> ExitCode {
                 Ok(dev) => {
                     let id = |v: Option<u16>| v.map_or_else(|| String::from("----"), |v| format!("{v:04x}"));
                     println!(
-                        "  {} authorized={} boot={} gen={} id={}:{} vendor={:?} device={:?} unique_id={} key={} hash={}",
+                        "  {} authorized={} boot={} gen={} id={}:{} vendor={:?} device={:?} unique_id={} key={} stored_key={} hash={}",
                         dev.name,
                         dev.authorized.as_u8(),
                         u8::from(dev.boot),
@@ -708,6 +735,11 @@ fn cmd_thunderbolt(args: &[String]) -> ExitCode {
                         dev.device_name,
                         dev.unique_id,
                         if dev.key_supported { "supported" } else { "no" },
+                        match keys.has_key(&dev.unique_id) {
+                            Ok(true) => "yes",
+                            Ok(false) => "no",
+                            Err(_) => "unknown",
+                        },
                         dev.hash,
                     );
                 }
