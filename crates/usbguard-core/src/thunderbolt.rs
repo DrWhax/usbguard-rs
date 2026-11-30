@@ -618,6 +618,10 @@ pub enum ThunderboltOutcome {
     Authorized,
     /// Allowed and already authorized: nothing written.
     AlreadyAuthorized,
+    /// Allowed with `key = "required"` on a `secure` domain, and already authorized
+    /// without a key challenge (`authorized = 1`, usually by the firmware at boot).
+    /// Counts as allowed: revoking could take away a boot disk. Nothing written.
+    AuthorizedWithoutKey,
     /// Blocked and not authorized: nothing written.
     Blocked,
     /// Wrote `authorized = 0` (domain supports deauthorization).
@@ -638,6 +642,7 @@ impl ThunderboltOutcome {
         match self {
             Self::Authorized => "authorized",
             Self::AlreadyAuthorized => "already_authorized",
+            Self::AuthorizedWithoutKey => "authorized_without_key",
             Self::Blocked => "blocked",
             Self::Deauthorized => "deauthorized",
             Self::RevokeUnsupported => "revoke_unsupported",

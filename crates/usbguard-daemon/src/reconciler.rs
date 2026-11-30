@@ -15,7 +15,7 @@ use usbguard_core::hash::DeviceHash;
 use usbguard_core::policy::{Action, InterfaceAuthorizedDefault, Policy, PolicyRule, PresentAction};
 use usbguard_sysfs::policy_fs::{PolicyLoadOptions, append_permanent_rule};
 use usbguard_core::thunderbolt::{
-    BoltStatus, EnforceMode, KeyMode, SecurityLevel, ThunderboltDecision, ThunderboltDevice,
+    Authorized, BoltStatus, EnforceMode, KeyMode, SecurityLevel, ThunderboltDecision, ThunderboltDevice,
     ThunderboltDomain, ThunderboltOutcome, decide_thunderbolt, parse_device_name,
 };
 use usbguard_sysfs::{SysFsBackend, SysFsError, ThunderboltBackend};
@@ -382,6 +382,7 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
                         outcome,
                         ThunderboltOutcome::Authorized
                             | ThunderboltOutcome::AlreadyAuthorized
+                            | ThunderboltOutcome::AuthorizedWithoutKey
                             | ThunderboltOutcome::KeptPresent
                             | ThunderboltOutcome::RevokeUnsupported
                     ) {
@@ -429,7 +430,14 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
         }
         if decision.action == Action::Allow {
             if is_authorized {
-                return Ok(ThunderboltOutcome::AlreadyAuthorized);
+                let without_required_key = domain.security == SecurityLevel::Secure
+                    && decision.key == KeyMode::Required
+                    && dev.authorized == Authorized::Yes;
+                return Ok(if without_required_key {
+                    ThunderboltOutcome::AuthorizedWithoutKey
+                } else {
+                    ThunderboltOutcome::AlreadyAuthorized
+                });
             }
             if !parent_ok {
                 return Ok(ThunderboltOutcome::ParentNotAuthorized);
@@ -1262,6 +1270,28 @@ mod tests {
                     (DOCK.to_owned(), "authorized".to_owned(), "1".to_owned()),
                 ]
             );
+        }
+
+        #[test]
+        fn secure_device_authorized_without_key_counts_as_allowed() {
+            // Firmware authorized it without a challenge (authorized = 1); deauthorization
+            // is supported, but the device must stay (it could be the boot disk).
+            for (state, expected) in [
+                ("1", ThunderboltOutcome::AuthorizedWithoutKey),
+                ("2", ThunderboltOutcome::AlreadyAuthorized),
+            ] {
+                let m = mock("secure", true, &[tb_dev(DOCK, DOCK_UUID, state, true)]);
+                let mut r = rec(m, policy(vec![allow("dock", DOCK_UUID, KeyMode::Required)]));
+                r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+                assert_eq!(authorized(&r, DOCK), state);
+                assert!(r.backend().tb_writes.is_empty());
+                assert_eq!(outcomes(&r), vec![(DOCK.to_owned(), expected)]);
+            }
+            // With key = "none" there is no key to miss.
+            let m = mock("secure", true, &[tb_dev(DOCK, DOCK_UUID, "1", true)]);
+            let mut r = rec(m, policy(vec![allow("dock", DOCK_UUID, KeyMode::None)]));
+            r.reconcile_thunderbolt(ReconcileMode::Runtime).unwrap();
+            assert_eq!(outcomes(&r), vec![(DOCK.to_owned(), ThunderboltOutcome::AlreadyAuthorized)]);
         }
 
         #[test]

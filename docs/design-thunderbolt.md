@@ -265,7 +265,7 @@ Implemented in phase 2 as three `AuditEventKind` variants. The outcome of a pass
 | `ThunderboltError` (`thunderbolt_error`) | path, error |
 | `ThunderboltDomainState` (`thunderbolt_domain_state`) | domain, security level, `iommu_dma_protection`, `deauthorization`, `boot_acl` entry count (`null` without a boot ACL), `enforced`, `not_enforced_reason` |
 
-Outcomes: `authorized`, `already_authorized`, `blocked`, `deauthorized`, `revoke_unsupported`, `key_missing`, `parent_not_authorized`, `kept_present`. Phase 3 adds `challenge_failed` and `key_enrolled`.
+Outcomes: `authorized`, `already_authorized`, `authorized_without_key`, `blocked`, `deauthorized`, `revoke_unsupported`, `key_missing`, `parent_not_authorized`, `kept_present`. Phase 3 adds `challenge_failed` and `key_enrolled`.
 
 Not-enforced reasons: `enforce = "off"` in the policy, `boltd` running, or the security level (`none`, `dponly`, `usbonly`, `nopcie`, unknown).
 
@@ -352,12 +352,9 @@ These must be confirmed before or during phase 2:
 8. That writing `"\n"` to `key` clears a key the kernel holds (used for `key = "none"` on `secure` domains).
 9. Whether writing `0` to `authorized` of a device that is already `0` is an error. The backend avoids it by reading `authorized` first.
 
-## Notes for Phase 3
-
-- A device on a `secure` domain that is already authorized without a key (`authorized = 1`, for example by the firmware) while its rule says `key = "required"` is currently reported as `already_authorized`. Phase 3 must decide whether that counts as unsatisfied (deauthorize where supported, otherwise `revoke_unsupported`).
-
 ## Decisions
 
 1. `boot_acl` defaults to `"keep"`. `[thunderbolt] boot_acl = "clear"` or `"sync"` is an explicit configuration choice. The daemon writes a startup warning and `usbguard-cli validate` writes a warning that list the UUIDs whenever `boot_acl` is not empty and the setting is `"keep"`. The installation guide explains the trade-off and recommends `"clear"` for systems that do not boot from Thunderbolt devices.
 2. Key enrollment happens only interactively. There is no `key = "enroll"` rule option.
 3. Listings show devices on domains that are not enforced, marked "not enforced".
+4. A device on a `secure` domain that is already authorized without a key (`authorized = 1`) while its rule says `key = "required"` counts as allowed. The daemon writes nothing and audits `authorized_without_key`. Reason: such a device was almost always authorized by the firmware (`boot_acl` or preboot), for example a Thunderbolt boot disk, and deauthorizing it could take away the root filesystem. The `boot_acl` warnings and `boot_acl = "clear"` address the remaining risk (a copied UUID in the boot ACL).
