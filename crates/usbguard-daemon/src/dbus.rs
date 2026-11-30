@@ -97,10 +97,45 @@ impl<B: SysFsBackend + Send + 'static> DbusManager<B> {
         }
     }
 
+    /// Describes the attached device with `hash` for the Polkit prompt: VID:PID, a
+    /// sanitized product name, the interface classes, and the port. The interfaces are
+    /// what the admin most needs to see (e.g. a "flash drive" that also has `03:01:01`).
+    fn describe_device_for_prompt(&self, hash: &DeviceHash) -> String {
+        let Ok(guard) = self.reconciler.lock() else {
+            return String::from("(device state unavailable)");
+        };
+        let Ok(devices) = guard.snapshot_devices() else {
+            return String::from("(device list unavailable)");
+        };
+        let Some(dev) = devices.iter().find(|d| &d.hash == hash) else {
+            return String::from("(device not attached)");
+        };
+        // The product string is device-controlled: strip control characters, quotes
+        // and markup, and cap its length so it cannot impersonate prompt text.
+        let name: String = dev
+            .name
+            .chars()
+            .filter(|c| !c.is_control() && !matches!(c, '"' | '<' | '>' | '&' | '$'))
+            .take(48)
+            .collect();
+        let mut ifaces: Vec<String> = dev.interface_classes().iter().map(ToString::to_string).collect();
+        ifaces.sort();
+        ifaces.dedup();
+        format!(
+            "{} \"{}\" interfaces [{}] on port {}",
+            dev.device_id,
+            name,
+            ifaces.join(", "),
+            dev.port
+        )
+    }
+
     async fn authorize_polkit(
         &self,
         header: &Header<'_>,
         action_id: &str,
+        device: Option<&DeviceHash>,
+        extra_details: &[(&str, String)],
     ) -> zbus::fdo::Result<PeerIdentity> {
         let sender = header
             .sender()
@@ -150,6 +185,13 @@ impl<B: SysFsBackend + Send + 'static> DbusManager<B> {
             ticket,
         };
 
+        // Built only after the per-UID ticket is held, so callers that are not yet
+        // authorized cannot make the daemon scan sysfs at an unbounded rate.
+        let mut prompt_details: Vec<(&str, String)> = extra_details.to_vec();
+        if let Some(h) = device {
+            prompt_details.push(("device", self.describe_device_for_prompt(h)));
+        }
+
         let allow_interactive = header.primary().flags().contains(Flags::AllowInteractiveAuth);
         let flags: u32 = u32::from(allow_interactive);
 
@@ -165,7 +207,11 @@ impl<B: SysFsBackend + Send + 'static> DbusManager<B> {
             let mut subject_details: HashMap<&str, Value<'_>> = HashMap::new();
             subject_details.insert("name", Value::from(sender.as_str()));
             let subject = ("system-bus-name", subject_details);
-            let details: HashMap<&str, &str> = HashMap::new();
+            // Substituted into the `.policy` message via `$(key)`.
+            let details: HashMap<&str, &str> = prompt_details
+                .iter()
+                .map(|(k, v)| (*k, v.as_str()))
+                .collect();
 
             let (is_authorized, _is_challenge, _out_details): (bool, bool, HashMap<String, String>) =
                 proxy
@@ -197,7 +243,7 @@ impl<B: SysFsBackend + Send + 'static> DbusManager<B> {
 impl<B: SysFsBackend + Send + 'static> DbusManager<B> {
     async fn list_devices(&self, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<Vec<String>> {
         let _peer = self
-            .authorize_polkit(&header, "org.usbguardrs1.Manager.ListDevices")
+            .authorize_polkit(&header, "org.usbguardrs1.Manager.ListDevices", None, &[])
             .await?;
         let guard = self
             .reconciler
@@ -221,7 +267,7 @@ impl<B: SysFsBackend + Send + 'static> DbusManager<B> {
 
     async fn list_rules(&self, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<Vec<String>> {
         let _peer = self
-            .authorize_polkit(&header, "org.usbguardrs1.Manager.ListRules")
+            .authorize_polkit(&header, "org.usbguardrs1.Manager.ListRules", None, &[])
             .await?;
         let guard = self
             .reconciler
@@ -237,7 +283,7 @@ impl<B: SysFsBackend + Send + 'static> DbusManager<B> {
 
     async fn list_devices_json(&self, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<String> {
         let _peer = self
-            .authorize_polkit(&header, "org.usbguardrs1.Manager.ListDevices")
+            .authorize_polkit(&header, "org.usbguardrs1.Manager.ListDevices", None, &[])
             .await?;
         let guard = self
             .reconciler
@@ -251,7 +297,7 @@ impl<B: SysFsBackend + Send + 'static> DbusManager<B> {
 
     async fn list_rules_json(&self, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<String> {
         let _peer = self
-            .authorize_polkit(&header, "org.usbguardrs1.Manager.ListRules")
+            .authorize_polkit(&header, "org.usbguardrs1.Manager.ListRules", None, &[])
             .await?;
         let guard = self
             .reconciler
@@ -266,11 +312,16 @@ impl<B: SysFsBackend + Send + 'static> DbusManager<B> {
         hash: String,
         include_port: bool,
     ) -> zbus::fdo::Result<String> {
-        let peer = self
-            .authorize_polkit(&header, "org.usbguardrs1.Manager.AllowDevicePermanently")
-            .await?;
         let parsed_hash = DeviceHash::parse(&hash)
             .map_err(|e| zbus::fdo::Error::InvalidArgs(e.to_string()))?;
+        let peer = self
+            .authorize_polkit(
+                &header,
+                "org.usbguardrs1.Manager.AllowDevicePermanently",
+                Some(&parsed_hash),
+                &[],
+            )
+            .await?;
         let mut guard = self
             .reconciler
             .lock()
@@ -303,9 +354,6 @@ impl<B: SysFsBackend + Send + 'static> DbusManager<B> {
         ttl_secs: u64,
         reason: String,
     ) -> zbus::fdo::Result<()> {
-        let peer = self
-            .authorize_polkit(&header, "org.usbguardrs1.Manager.SetTemporaryOverride")
-            .await?;
         if ttl_secs == 0 || ttl_secs > 86_400 {
             return Err(zbus::fdo::Error::InvalidArgs(String::from(
                 "ttl_secs must be between 1 and 86400",
@@ -328,6 +376,17 @@ impl<B: SysFsBackend + Send + 'static> DbusManager<B> {
                 )));
             }
         };
+        let peer = self
+            .authorize_polkit(
+                &header,
+                "org.usbguardrs1.Manager.SetTemporaryOverride",
+                Some(&parsed_hash),
+                &[
+                    ("override_action", action.clone()),
+                    ("ttl_secs", ttl_secs.to_string()),
+                ],
+            )
+            .await?;
         let mut guard = self
             .reconciler
             .lock()
@@ -346,7 +405,7 @@ impl<B: SysFsBackend + Send + 'static> DbusManager<B> {
 
     async fn reload_policy(&self, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<u32> {
         let peer = self
-            .authorize_polkit(&header, "org.usbguardrs1.Manager.ReloadPolicy")
+            .authorize_polkit(&header, "org.usbguardrs1.Manager.ReloadPolicy", None, &[])
             .await?;
         let new_policy = load_policy_path(&self.policy_path, self.load_opts)
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;

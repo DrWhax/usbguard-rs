@@ -79,6 +79,13 @@ fn main() -> ExitCode {
                 };
                 cfg.varlink_acl.read_uids.push(v);
             }
+            "--allow-read-gid" => {
+                let Some(v) = args.next().and_then(|s| s.parse::<u32>().ok()) else {
+                    eprintln!("error: --allow-read-gid requires a numeric GID");
+                    return ExitCode::FAILURE;
+                };
+                cfg.varlink_acl.read_gids.push(v);
+            }
             "--allow-modify-uid" => {
                 let Some(v) = args.next().and_then(|s| s.parse::<u32>().ok()) else {
                     eprintln!("error: --allow-modify-uid requires a numeric UID");
@@ -101,6 +108,7 @@ fn main() -> ExitCode {
 --session-bus            Use D-Bus session bus instead of system bus (testing)\n  \
 --varlink <PATH>         Bind Varlink Unix socket (SO_PEERCRED + SO_PEERGROUPS)\n  \
 --allow-read-uid <UID>   Grant Varlink read access to UID\n  \
+--allow-read-gid <GID>   Grant Varlink read access to GID\n  \
 --allow-modify-uid <UID> Grant Varlink modify access to UID\n  \
 --allow-modify-gid <GID> Grant Varlink modify access to GID\n  \
 --policy <PATH>          Path to strict TOML policy file or directory\n  \
@@ -134,6 +142,7 @@ fn main() -> ExitCode {
     for warning in policy.lint() {
         eprintln!("warning: {warning:?}");
     }
+    warn_if_kernel_authorizes_by_default(&cfg.sysfs_root);
 
     if cfg.dry_run {
         println!(
@@ -373,6 +382,27 @@ fn run_desktop_linux(
 
         ExitCode::SUCCESS
     })
+}
+
+/// Warns when the kernel authorizes new USB devices by default.
+///
+/// Until the daemon has written `authorized_default` to every controller, the kernel
+/// default (`usbcore.authorized_default`) decides. With `1` or `-1`, devices present at
+/// boot, and devices behind a controller that appears at runtime (Thunderbolt/USB4
+/// docks, PCIe hotplug), get drivers bound before the daemon can deauthorize them.
+fn warn_if_kernel_authorizes_by_default(sysfs_root: &std::path::Path) {
+    let p = sysfs_root.join("module/usbcore/parameters/authorized_default");
+    let Ok(raw) = std::fs::read_to_string(&p) else {
+        return;
+    };
+    let value = raw.trim();
+    if value != "0" && value != "2" {
+        eprintln!(
+            "warning: usbcore.authorized_default={value}: the kernel authorizes USB devices \
+before usbguard-rs runs (at boot and behind hot-added controllers). Add \
+usbcore.authorized_default=0 (or 2 to trust internal ports) to the kernel command line."
+        );
+    }
 }
 
 /// Runs the startup reconciliation pass.

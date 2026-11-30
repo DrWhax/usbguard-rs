@@ -1,0 +1,23 @@
+# usbguard-hid-bpf driver allowlist (example; not active).
+#
+# Copy to /etc/usbguard-rs/hid-bpf-drivers.allow (root-owned, mode 0644 or 0600) to let
+# guarded HID devices bind to these drivers in addition to hid-generic.
+#
+# A HID driver's report_fixup() runs AFTER the HID-BPF guard and can put a keyboard
+# back into the report descriptor. Add a driver only if you trust it for every VID:PID
+# it matches, and pin vendor_id/product_id in the USB allow rule for the device.
+#
+# One name per line. List the kernel module name (checked before binding, as printed by
+# `modprobe --resolve-alias $(cat /sys/bus/hid/devices/<dev>/modalias)`) AND the driver
+# name (checked after binding, as listed in /sys/bus/hid/drivers/). '-' and '_' are
+# treated as equal.
+
+# Logitech Unifying/Bolt receivers and paired devices
+#hid_logitech_dj
+#logitech-djreceiver
+#logitech-djdevice
+#hid_logitech_hidpp
+#logitech-hidpp-device
+
+# Touchpads and touchscreens (module and driver have the same name)
+#hid-multitouch

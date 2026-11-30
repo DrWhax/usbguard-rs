@@ -97,11 +97,18 @@ pub fn encode_journald_payload(record: &AuditRecord) -> Vec<u8> {
             hash,
             action,
             ttl_secs,
+            reason,
         } => {
             push_field(&mut buf, "USBGUARD_EVENT", "temporary_override_set");
             push_field(&mut buf, "USBGUARD_DEVICE_HASH", hash);
             push_field(&mut buf, "USBGUARD_ACTION", &format!("{action:?}"));
             push_field(&mut buf, "USBGUARD_TTL_SECS", &ttl_secs.to_string());
+            push_field(&mut buf, "USBGUARD_REASON", reason);
+        }
+        AuditEventKind::PermanentRuleAdded { hash, rule_id } => {
+            push_field(&mut buf, "USBGUARD_EVENT", "permanent_rule_added");
+            push_field(&mut buf, "USBGUARD_DEVICE_HASH", hash);
+            push_field(&mut buf, "USBGUARD_RULE_ID", rule_id);
         }
     }
     buf

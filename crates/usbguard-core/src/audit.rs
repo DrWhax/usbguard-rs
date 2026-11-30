@@ -34,6 +34,12 @@ pub enum AuditEventKind {
         hash: String,
         action: Action,
         ttl_secs: u64,
+        reason: String,
+    },
+    /// A permanent allow rule was written to disk for an attached device.
+    PermanentRuleAdded {
+        hash: String,
+        rule_id: String,
     },
 }
 
@@ -126,6 +132,7 @@ impl AuditRecord {
                 hash,
                 action,
                 ttl_secs,
+                reason,
             } => {
                 out.push_str("{\"type\":\"temporary_override_set\",\"hash\":");
                 push_json_string(&mut out, hash);
@@ -133,6 +140,15 @@ impl AuditRecord {
                 push_json_string(&mut out, action_str(*action));
                 out.push_str(",\"ttl_secs\":");
                 out.push_str(&ttl_secs.to_string());
+                out.push_str(",\"reason\":");
+                push_json_string(&mut out, reason);
+                out.push('}');
+            }
+            AuditEventKind::PermanentRuleAdded { hash, rule_id } => {
+                out.push_str("{\"type\":\"permanent_rule_added\",\"hash\":");
+                push_json_string(&mut out, hash);
+                out.push_str(",\"rule_id\":");
+                push_json_string(&mut out, rule_id);
                 out.push('}');
             }
         }

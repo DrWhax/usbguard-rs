@@ -116,6 +116,40 @@ This build enables `--desktop` (D-Bus, asynchronous Polkit, asynchronous Varlink
      systemctl --user enable --now usbguard-tray.service
      ```
 
+8. Stop the kernel from authorizing USB devices before the daemon starts.
+
+   By default, the kernel authorizes every USB device immediately (`usbcore.authorized_default=1`).
+   The daemon can only change this after it starts. Until then:
+
+   - Devices that are connected at boot get drivers. This includes drivers in the initramfs.
+   - Devices behind a controller that appears at runtime (a Thunderbolt or USB4 dock, PCIe hotplug) get drivers before the daemon sees the new controller.
+
+   A malicious USB keyboard can type commands in that time.
+   To close this window, add one of these values to the kernel command line:
+
+   | Value | Result |
+   | --- | --- |
+   | `usbcore.authorized_default=0` | The kernel authorizes no device. The daemon authorizes the devices that the policy allows. |
+   | `usbcore.authorized_default=2` | The kernel authorizes only devices on internal (hardwired) ports, for example a built-in laptop keyboard. |
+
+   > **Caution:** With `0`, a USB keyboard does not work until the daemon starts. Make sure that your policy allows your keyboard before you reboot. Otherwise you cannot type your disk encryption passphrase or log in. Use `2` if your keyboard is internal.
+
+   - GRUB: add the value to `GRUB_CMDLINE_LINUX` in `/etc/default/grub`, then run `sudo grub-mkconfig -o /boot/grub/grub.cfg`.
+   - systemd-boot with `kernel-install`: add the value to `/etc/kernel/cmdline`, then reinstall the kernel or rebuild the unified kernel image.
+   - systemd-boot with unified kernel images (UKI, `/boot/EFI/Linux/*.efi`), for example on Arch Linux: there is no `/etc/default/grub`. Each UKI contains its own command line, which is set when the image is built. Find the file that the build uses:
+     - Images that `mkinitcpio -P` builds from `/etc/mkinitcpio.d/*.preset` use `/etc/kernel/cmdline`. Add the value to the end of its single line, then run `sudo mkinitcpio -P`.
+     - A custom image uses the file given to `mkinitcpio --cmdline` (or `ukify --cmdline`) in its build script. Add the value there, then run the build again.
+
+     With Secure Boot, sign the new image again (`sbctl` does this automatically for images in its database). Add the value to every boot entry that you use, including fallback entries.
+
+   Check the active value:
+
+   ```bash
+   cat /sys/module/usbcore/parameters/authorized_default
+   ```
+
+   If the value is `1` or `-1`, the daemon writes a warning at startup.
+
 ## Niri Compositor Setup
 
 `niri --session` binds to `graphical-session.target`, so `usbguard-tray.service` starts and stops with Niri automatically.

@@ -105,8 +105,21 @@ impl<B: SysFsBackend> Reconciler<B> {
         reason: String,
         now: Instant,
     ) -> Result<(), SysFsError> {
+        // Host controllers (root hubs) are never subject to overrides: blocking one
+        // would deauthorize the whole bus, including the keyboard and mouse.
+        if self.backend.list_device_paths().is_ok_and(|paths| {
+            paths.iter().any(|p| {
+                self.backend
+                    .read_device(p)
+                    .is_ok_and(|d| d.is_controller && d.hash == hash)
+            })
+        }) {
+            return Err(SysFsError::InvalidDevice(String::from(
+                "temporary overrides cannot target a USB host controller",
+            )));
+        }
         self.overrides
-            .insert(hash, action, reason, ttl, now)
+            .insert(hash, action, reason.clone(), ttl, now)
             .map_err(|e| SysFsError::InvalidDevice(e.to_owned()))?;
         self.push_audit(AuditRecord {
             actor,
@@ -114,6 +127,7 @@ impl<B: SysFsBackend> Reconciler<B> {
                 hash: hash.to_string(),
                 action,
                 ttl_secs: ttl.as_secs(),
+                reason,
             },
         });
         self.reconcile_all(ReconcileMode::Runtime, now)
@@ -184,6 +198,13 @@ impl<B: SysFsBackend> Reconciler<B> {
         let rule = PolicyRule::from_device_allow(&dev, base_id, include_port, true);
         let (new_policy, assigned_id) =
             append_permanent_rule(policy_path, load_opts, rule).map_err(|e| e.to_string())?;
+        self.push_audit(AuditRecord {
+            actor,
+            kind: usbguard_core::audit::AuditEventKind::PermanentRuleAdded {
+                hash: hash.to_string(),
+                rule_id: assigned_id.clone(),
+            },
+        });
         self.reload_policy(new_policy, actor, now)
             .map_err(|e| e.to_string())?;
         Ok(assigned_id)
@@ -294,11 +315,9 @@ impl<B: SysFsBackend> Reconciler<B> {
             )?;
         }
 
+        // Controllers ignore temporary overrides (see `set_temporary_override`).
         let decision = if device.is_controller {
-            match self.overrides.get_active(&device.hash, now) {
-                Some(ov) => decide(&self.policy, device, Some(&ov)),
-                None => decide_present(&self.policy, device),
-            }
+            decide_present(&self.policy, device)
         } else {
             match mode {
                 ReconcileMode::InitialEnumeration => decide_present(&self.policy, device),
@@ -603,6 +622,22 @@ mod tests {
 
         // Reloading policy (which has zero controller rules!) MUST keep usb1 authorized.
         reconciler.reload_policy(Policy::default(), actor, now).unwrap();
+        assert!(reconciler.backend().devices.get("/devices/pci0/usb1").unwrap().raw.authorized);
+
+        // A Block/Reject override aimed at the controller is refused and has no effect.
+        let ctrl_hash = reconciler.backend().read_device("/devices/pci0/usb1").unwrap().hash;
+        for action in [Action::Block, Action::Reject] {
+            let res = reconciler.set_temporary_override(
+                actor,
+                ctrl_hash,
+                action,
+                Duration::from_secs(60),
+                String::from("test"),
+                now,
+            );
+            assert!(res.is_err(), "override on controller must be rejected");
+        }
+        reconciler.reconcile_all(ReconcileMode::Runtime, now).unwrap();
         assert!(reconciler.backend().devices.get("/devices/pci0/usb1").unwrap().raw.authorized);
     }
 

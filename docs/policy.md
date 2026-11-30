@@ -40,7 +40,7 @@ The `[defaults]` section sets system-wide fallback behavior.
 
 | Key | Allowed Values | Default | Meaning |
 | --- | --- | --- | --- |
-| `controller_authorized_default` | `"none"`, `"internal"`, `"keep"` | `"none"` | Value written to controller `authorized_default`. `"internal"` falls back to `"none"` if the kernel rejects `2`. |
+| `controller_authorized_default` | `"none"`, `"internal"`, `"keep"` | `"none"` | Value written to controller `authorized_default`. `"internal"` falls back to `"none"` if the kernel rejects `2`. `"keep"` keeps the kernel default, so new devices get drivers before the daemon checks them. `usbguard-cli validate` warns about `"keep"`. |
 | `interface_authorized_default` | `"none"`, `"all"` | `"none"` | Value written to controller `interface_authorized_default` when the kernel exposes it. With `"all"`, the kernel binds drivers on every interface the moment a device is authorized, before per-interface restrictions apply. The daemon therefore forces `"none"` whenever any rule uses `allow_interfaces`. |
 | `implicit_action` | `"block"`, `"reject"` | `"block"` | Action for devices that match no rule. `"allow"` is forbidden. |
 | `present_device_action` | `"apply_policy"`, `"keep"`, `"block"`, `"reject"` | `"apply_policy"` | Action for devices already present when the daemon starts. |
@@ -72,7 +72,7 @@ All specified criteria in a rule must match the device.
 | `product_id` | 4 hex digits | Matches the USB product ID. Requires `vendor_id`. |
 | `name` | String | Exact match against the sysfs `product` string. |
 | `serial` | String | Exact match against the sysfs `serial` string. |
-| `hash` | `"sha256:<64 hex>"` | Matches the domain-separated device fingerprint. |
+| `hash` | `"sha256:<64 hex>"` | Matches the domain-separated device fingerprint. A copy of the device with the same descriptors, strings and serial number has the same hash. The hash does not include the HID report descriptor. |
 | `parent_hash` | `"sha256:<64 hex>"` | Matches the hash of the parent USB port or device. |
 | `via_port` | String | Exact match against the USB port path (for example, `"1-2"`). |
 | `connect_type` | `"hotplug"`, `"hardwired"`, `"not_used"`, `"unknown"` | Matches sysfs `port/connect_type`. |

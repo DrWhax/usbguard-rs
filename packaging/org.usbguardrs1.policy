@@ -26,7 +26,7 @@
 
   <action id="org.usbguardrs1.Manager.SetTemporaryOverride">
     <description>Temporarily allow, block, or reject a USB device</description>
-    <message>Authentication is required to set a temporary USB device override</message>
+    <message>Authentication is required to $(override_action) USB device $(device) for $(ttl_secs) seconds</message>
     <defaults>
       <allow_any>no</allow_any>
       <allow_inactive>no</allow_inactive>
@@ -36,7 +36,7 @@
 
   <action id="org.usbguardrs1.Manager.AllowDevicePermanently">
     <description>Permanently allow a connected USB device in the policy</description>
-    <message>Authentication is required to add a permanent USB allow rule</message>
+    <message>Authentication is required to permanently allow USB device $(device)</message>
     <defaults>
       <allow_any>no</allow_any>
       <allow_inactive>no</allow_inactive>

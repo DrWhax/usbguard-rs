@@ -46,8 +46,16 @@ impl VarlinkAcl {
     }
 }
 
-/// Total wall-clock budget for one client to send its request and receive the reply.
+/// Total wall-clock budget for one async (desktop-mode) client to send its request and
+/// receive the reply. Each async client runs in its own task, so a slow client only
+/// occupies its own connection slot.
 const CLIENT_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Total budget for one headless-mode client. Headless mode serves Varlink inline on
+/// the single-threaded `poll()` loop, so this bounds how long an authorized but slow
+/// (or malicious) peer can delay USB reconciliation per connection. A well-behaved
+/// local client sends its whole request in one write, well under this limit.
+const HEADLESS_CLIENT_DEADLINE: Duration = Duration::from_millis(1000);
 
 /// Maximum number of (most recent) audit records returned by `GetAuditLog`.
 pub const MAX_AUDIT_RECORDS_PER_RESPONSE: usize = 256;
@@ -144,9 +152,9 @@ pub fn handle_varlink_stream<B: SysFsBackend>(
     now: Instant,
 ) -> Result<(), std::io::Error> {
     let start = Instant::now();
-    let deadline = start.checked_add(CLIENT_DEADLINE).unwrap_or(start);
-    stream.set_read_timeout(Some(CLIENT_DEADLINE))?;
-    stream.set_write_timeout(Some(CLIENT_DEADLINE))?;
+    let deadline = start.checked_add(HEADLESS_CLIENT_DEADLINE).unwrap_or(start);
+    stream.set_read_timeout(Some(HEADLESS_CLIENT_DEADLINE))?;
+    stream.set_write_timeout(Some(HEADLESS_CLIENT_DEADLINE))?;
 
     // Authenticate BEFORE reading any request bytes: unauthorized peers are dropped
     // immediately and can never occupy the (single-threaded) event loop.

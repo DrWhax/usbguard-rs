@@ -7,6 +7,15 @@
 // or generic HID device `03:00:00`), parses HID 1.11 report items before `hid-input`
 // binds and rewrites any Global Usage Page = Keyboard/Keypad (0x07) item to
 // Vendor-Defined (0xFF), preventing injected keystrokes.
+//
+// A special HID driver's `report_fixup` runs AFTER this BPF fixup and can put a keyboard
+// back (hid-keytouch replaces the whole descriptor), so usbguard-hid-bpf only lets a
+// guarded device bind to hid-generic or an admin-allowlisted driver.
+//
+// Deliberately NO `hid_device_event` program: registering one on a HID device that has
+// not been parsed yet (the probe gate's normal case) makes the kernel size its event
+// buffer from zero reports (kzalloc(0) == ZERO_SIZE_PTR) and never resize it, and the
+// first input report then oopses in dispatch_hid_bpf_device_event(). Seen on 7.3.
 
 #include <linux/bpf.h>
 #include <bpf/bpf_helpers.h>
@@ -119,8 +128,10 @@ static long scan_item(__u64 index, void *arg)
 
     __u8 header = rd8(data, pos);
 
-    // Long item: 0xFE <data_len> <long_item_tag> <payload...>
-    if (header == 0xFE) {
+    // Long item: <tag 0xF?> <data_len> <long_item_tag> <payload...>
+    // The kernel's fetch_item() treats ANY header whose tag nibble is 0xF as a long
+    // item (not just 0xFE), so mirror that to keep both parsers in step.
+    if ((header >> 4) == 0xF) {
         if (pos + 2 >= len) {
             c->pos = len;
             return 1;
@@ -173,7 +184,7 @@ int BPF_PROG(usbguard_rdesc_fixup, struct hid_bpf_ctx *hctx)
     __u32 len = (__u32)raw_size;
     __u8 *data = hid_bpf_get_data(hctx, 0, HID_MAX_DESCRIPTOR_SIZE);
     if (!data)
-        return 0;
+        return 0; /* cannot happen: rdesc_fixup always gets a HID_MAX_DESCRIPTOR_SIZE buffer */
 
     if (len > HID_MAX_DESCRIPTOR_SIZE) {
         wr8(data, 0, 0x06);

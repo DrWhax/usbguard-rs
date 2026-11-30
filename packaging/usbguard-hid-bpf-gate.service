@@ -5,7 +5,9 @@ Documentation=file:///usr/share/doc/usbguard-rs/security.md
 # HID interface can bind hid-input (and inject keystrokes) before its guard exists.
 DefaultDependencies=no
 Wants=sys-fs-bpf.mount
-After=sys-fs-bpf.mount systemd-udevd.service
+# After the coldplug trigger: synthetic "add" events for devices that were already
+# present then reach `usbguard-hid-bpf probe` with the gate already in place.
+After=sys-fs-bpf.mount systemd-udevd.service systemd-udev-trigger.service
 Before=usbguard-rs.service usbguard-rs-desktop.service shutdown.target
 Conflicts=shutdown.target
 

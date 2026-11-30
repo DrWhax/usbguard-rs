@@ -284,16 +284,26 @@ pub struct Policy {
 /// Lint warnings surfaced by `usbguard-cli validate`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyWarning {
+    /// An `allow` rule admits HID interfaces without pinning the device hash.
+    /// Pinning the hash stops casual substitution, but it does NOT cover the HID
+    /// report descriptor: a deliberate clone of the device's USB descriptors,
+    /// strings and serial still matches. Use the HID-BPF guard for that.
     HidRuleWithoutHash { rule_id: String },
     EmptyRuleId { index: usize },
+    /// `controller_authorized_default = "keep"` leaves the kernel default in place, so
+    /// new devices are authorized (and drivers bind) before the daemon reconciles them.
+    ControllerDefaultKeep,
 }
 
 impl Policy {
-    /// Checks for risky configurations (e.g., hash-less HID allow rules vulnerable to
-    /// post-authorization HID report descriptor spoofing).
+    /// Checks for risky configurations (hash-less HID allow rules, controller
+    /// defaults that let the kernel authorize devices before the daemon runs).
     #[must_use]
     pub fn lint(&self) -> Vec<PolicyWarning> {
         let mut warnings = Vec::new();
+        if self.defaults.controller_authorized_default == ControllerAuthorizedDefault::Keep {
+            warnings.push(PolicyWarning::ControllerDefaultKeep);
+        }
         for (index, rule) in self.rules.iter().enumerate() {
             if rule.id.trim().is_empty() {
                 warnings.push(PolicyWarning::EmptyRuleId { index });

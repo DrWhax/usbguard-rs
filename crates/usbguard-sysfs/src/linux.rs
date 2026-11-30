@@ -261,6 +261,26 @@ impl LinuxSysFs {
         }
     }
 
+    /// Reads `(bInterfaceNumber, authorized)` for every interface directory of the
+    /// active configuration. An interface whose `authorized` attribute is missing or
+    /// unreadable is reported as deauthorized.
+    fn read_interface_authorization(dev_dir: &Path) -> Vec<(u8, bool)> {
+        let mut out = Vec::new();
+        let Ok(entries) = fs::read_dir(dev_dir) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let num_str = Self::read_attr_string(&p, "bInterfaceNumber", true).unwrap_or_default();
+            let Ok(iface_num) = u8::from_str_radix(num_str.trim(), 16) else {
+                continue;
+            };
+            let auth = Self::read_attr_string(&p, "authorized", true).unwrap_or_default() == "1";
+            out.push((iface_num, auth));
+        }
+        out
+    }
+
     fn compute_parent_hash(&self, dev_dir: &Path) -> Result<DeviceHash, SysFsError> {
         let Some(parent_dir) = dev_dir.parent() else {
             return Err(SysFsError::InvalidDevice(String::from(
@@ -340,7 +360,7 @@ impl SysFsBackend for LinuxSysFs {
         let raw_descriptors = Self::read_attr_bytes(&dir, "descriptors")?;
         let parent_hash = self.compute_parent_hash(&dir)?;
 
-        DeviceSnapshot::from_raw(RawSysFsDeviceData {
+        let mut snapshot = DeviceSnapshot::from_raw(RawSysFsDeviceData {
             sysfs_path: sysfs_path.to_owned(),
             port,
             name,
@@ -350,7 +370,22 @@ impl SysFsBackend for LinuxSysFs {
             authorized,
             raw_descriptors,
         })
-        .map_err(|e| SysFsError::InvalidDevice(e.to_string()))
+        .map_err(|e| SysFsError::InvalidDevice(e.to_string()))?;
+
+        // Record each interface's real `authorized` state (not just the device-level
+        // flag), so `present_device_action = "keep"` preserves interfaces that an
+        // earlier daemon instance deauthorized. Interface numbers with no sysfs
+        // directory (inactive configurations) keep the device-level value; they are
+        // never written by `apply_decision`.
+        let live = Self::read_interface_authorization(&dir);
+        for iface in &mut snapshot.interfaces {
+            if let Some(&(_, iface_auth)) =
+                live.iter().find(|(num, _)| *num == iface.interface_number)
+            {
+                iface.authorized = snapshot.authorized && iface_auth;
+            }
+        }
+        Ok(snapshot)
     }
 
     fn set_controller_defaults(
@@ -991,6 +1026,33 @@ mod tests {
             recv_verified_uevent_bounded(rx.as_raw_fd(), 3).unwrap(),
             RecvOutcome::WouldBlock
         );
+    }
+
+    #[test]
+    fn read_device_reports_per_interface_authorization() {
+        let root = std::env::temp_dir().join(format!("usbguard-rs-ifauth-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dev = root.join("devices/pci0/usb1/1-1");
+        fs::create_dir_all(dev.join("1-1:1.0")).unwrap();
+        fs::create_dir_all(dev.join("1-1:1.1")).unwrap();
+        let mut d = vec![18u8, 1, 0, 2, 0, 0, 0, 64, 0x50, 0x10, 0x07, 0x04, 0, 5, 1, 2, 3, 1];
+        d.extend_from_slice(&[9, 2, 27, 0, 2, 1, 0, 0x80, 50]);
+        d.extend_from_slice(&[9, 4, 0, 0, 0, 0x03, 0x01, 0x01, 0]); // HID keyboard
+        d.extend_from_slice(&[9, 4, 1, 0, 0, 0x0b, 0x00, 0x00, 0]); // CCID
+        fs::write(dev.join("descriptors"), &d).unwrap();
+        fs::write(dev.join("product"), "YubiKey\n").unwrap();
+        fs::write(dev.join("authorized"), "1\n").unwrap();
+        fs::write(dev.join("1-1:1.0/bInterfaceNumber"), "00\n").unwrap();
+        fs::write(dev.join("1-1:1.0/authorized"), "0\n").unwrap();
+        fs::write(dev.join("1-1:1.1/bInterfaceNumber"), "01\n").unwrap();
+        fs::write(dev.join("1-1:1.1/authorized"), "1\n").unwrap();
+
+        let snap = LinuxSysFs::new(&root).read_device("/devices/pci0/usb1/1-1").unwrap();
+        let auth = |n: u8| snap.interfaces.iter().find(|i| i.interface_number == n).unwrap().authorized;
+        assert!(snap.authorized);
+        assert!(!auth(0), "deauthorized HID interface must be reported as such");
+        assert!(auth(1));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

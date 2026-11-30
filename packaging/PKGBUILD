@@ -33,6 +33,7 @@ package() {
   install -Dm644 packaging/99-usbguard-hid-bpf.rules "$pkgdir/usr/lib/udev/rules.d/99-usbguard-hid-bpf.rules"
   install -Dm644 packaging/usbguard-hid-bpf-gate.service "$pkgdir/usr/lib/systemd/system/usbguard-hid-bpf-gate.service"
   install -Dm644 docs/security.md "$pkgdir/usr/share/doc/usbguard-rs/security.md"
+  install -Dm644 packaging/hid-bpf-drivers.allow.example "$pkgdir/usr/share/doc/usbguard-rs/hid-bpf-drivers.allow.example"
   install -Dm644 packaging/usbguard-tray.desktop "$pkgdir/usr/share/applications/usbguard-tray.desktop"
   install -Dm644 packaging/usbguard-tray.service "$pkgdir/usr/lib/systemd/user/usbguard-tray.service"
   install -Dm644 packaging/usbguard-rs.service "$pkgdir/usr/lib/systemd/system/usbguard-rs.service"

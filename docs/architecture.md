@@ -66,3 +66,5 @@ Runtime approvals stay in memory inside the daemon.
 They always have a time-to-live (TTL) between 1 second and 86,400 seconds.
 Temporary overrides never change or rewrite policy files on disk.
 When an override expires, the daemon reconciles the affected device against the static policy.
+Overrides never apply to USB host controllers.
+An `allow` override authorizes all interfaces of the device and applies to every device with the same hash.

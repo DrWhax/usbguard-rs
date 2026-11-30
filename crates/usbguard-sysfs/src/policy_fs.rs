@@ -285,7 +285,14 @@ pub fn write_policy_atomic(dest: &Path, content: &str) -> Result<(), PolicyFsErr
             path: dest.to_path_buf(),
             source,
         }
-    })
+    })?;
+
+    // Persist the rename itself. Best-effort: losing it on a crash only means the
+    // rule is missing after reboot, which fails closed (the device stays blocked).
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 /// Filename used when appending permanent GUI-approved rules into a policy drop-in directory.
