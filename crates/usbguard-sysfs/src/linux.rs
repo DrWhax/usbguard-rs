@@ -158,7 +158,7 @@ unsafe extern "C" {
 /// Real Linux `/sys` backend with strict path-root validation and per-interface authorization.
 #[derive(Debug)]
 pub struct LinuxSysFs {
-    sysfs_root: PathBuf,
+    pub(crate) sysfs_root: PathBuf,
 }
 
 impl LinuxSysFs {
@@ -169,7 +169,7 @@ impl LinuxSysFs {
         }
     }
 
-    fn resolve_device_dir(&self, sysfs_path: &str) -> Result<PathBuf, SysFsError> {
+    pub(crate) fn resolve_device_dir(&self, sysfs_path: &str) -> Result<PathBuf, SysFsError> {
         validate_devpath(sysfs_path).map_err(|e| SysFsError::InvalidDevice(e.to_string()))?;
         let rel = sysfs_path.trim_start_matches('/');
         let joined = self.sysfs_root.join(rel);
@@ -191,7 +191,7 @@ impl LinuxSysFs {
         Ok(canonical)
     }
 
-    fn read_attr_string(dir: &Path, name: &str, optional: bool) -> Result<String, SysFsError> {
+    pub(crate) fn read_attr_string(dir: &Path, name: &str, optional: bool) -> Result<String, SysFsError> {
         let p = dir.join(name);
         let mut f = match OpenOptions::new()
             .read(true)

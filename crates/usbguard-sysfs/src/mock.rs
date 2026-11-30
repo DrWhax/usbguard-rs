@@ -7,8 +7,12 @@ use std::collections::BTreeMap;
 use usbguard_core::decision::DeviceDecision;
 use usbguard_core::device::{DeviceSnapshot, RawSysFsDeviceData};
 use usbguard_core::policy::{Action, ControllerAuthorizedDefault, InterfaceAuthorizedDefault};
+use usbguard_core::thunderbolt::{
+    RawThunderboltDevice, RawThunderboltDomain, ThunderboltDevice, ThunderboltDomain, parse_device_name,
+    route_depth,
+};
 
-use crate::{SysFsBackend, SysFsError};
+use crate::{SysFsBackend, SysFsError, ThunderboltBackend};
 
 #[derive(Debug, Clone)]
 pub struct MockDeviceEntry {
@@ -22,6 +26,9 @@ pub struct MockDeviceEntry {
 #[derive(Debug, Default)]
 pub struct MockSysFs {
     pub devices: BTreeMap<String, MockDeviceEntry>,
+    pub tb_domains: Vec<RawThunderboltDomain>,
+    /// Keyed by sysfs path. Host routers may be inserted; they are never listed.
+    pub tb_devices: BTreeMap<String, RawThunderboltDevice>,
 }
 
 impl MockSysFs {
@@ -140,5 +147,41 @@ impl SysFsBackend for MockSysFs {
             .ok_or_else(|| SysFsError::NotFound(sysfs_path.to_owned()))?;
         entry.raw.authorized = false;
         Ok(())
+    }
+}
+
+impl ThunderboltBackend for MockSysFs {
+    fn list_thunderbolt_domains(&self) -> Result<Vec<ThunderboltDomain>, SysFsError> {
+        let mut out = self
+            .tb_domains
+            .iter()
+            .cloned()
+            .map(ThunderboltDomain::from_raw)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| SysFsError::InvalidDevice(e.to_string()))?;
+        out.sort_by_key(|d| d.index);
+        Ok(out)
+    }
+
+    fn list_thunderbolt_device_paths(&self) -> Result<Vec<String>, SysFsError> {
+        let mut keyed: Vec<_> = self
+            .tb_devices
+            .iter()
+            .filter_map(|(path, raw)| {
+                let (domain, route) = parse_device_name(&raw.name).unwrap_or((u32::MAX, u64::MAX));
+                (route != 0).then(|| ((domain, route_depth(route), route), path.clone()))
+            })
+            .collect();
+        keyed.sort();
+        Ok(keyed.into_iter().map(|(_, p)| p).collect())
+    }
+
+    fn read_thunderbolt_device(&self, sysfs_path: &str) -> Result<ThunderboltDevice, SysFsError> {
+        let raw = self
+            .tb_devices
+            .get(sysfs_path)
+            .ok_or_else(|| SysFsError::NotFound(sysfs_path.to_owned()))?;
+        ThunderboltDevice::from_raw(raw.clone())
+            .map_err(|e| SysFsError::InvalidDevice(format!("{sysfs_path}: {e}")))
     }
 }

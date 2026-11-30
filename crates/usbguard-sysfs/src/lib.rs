@@ -9,6 +9,7 @@ pub mod linux;
 pub mod mock;
 pub mod peer_cred;
 pub mod policy_fs;
+pub mod thunderbolt;
 
 use std::fmt;
 
@@ -46,6 +47,7 @@ pub mod oflags {
 use usbguard_core::decision::DeviceDecision;
 use usbguard_core::device::DeviceSnapshot;
 use usbguard_core::policy::{ControllerAuthorizedDefault, InterfaceAuthorizedDefault};
+use usbguard_core::thunderbolt::{ThunderboltDevice, ThunderboltDomain};
 use usbguard_core::uevent::KernelUEvent;
 
 /// Events delivered to the daemon's single-threaded reconciliation loop.
@@ -113,4 +115,18 @@ pub trait SysFsBackend {
     /// read or parsed. Used where removing the device would be too disruptive
     /// (initial enumeration) but leaving it authorized would be a bypass.
     fn block_raw_path(&mut self, sysfs_path: &str) -> Result<(), SysFsError>;
+}
+
+/// Read access to `/sys/bus/thunderbolt`. A host without Thunderbolt (no bus
+/// directory) has no domains and no devices; that is not an error.
+pub trait ThunderboltBackend {
+    /// Lists every Thunderbolt / USB4 domain.
+    fn list_thunderbolt_domains(&self) -> Result<Vec<ThunderboltDomain>, SysFsError>;
+
+    /// Lists Thunderbolt device sysfs paths, excluding host routers and XDomain
+    /// links, ordered by domain, then parents before children.
+    fn list_thunderbolt_device_paths(&self) -> Result<Vec<String>, SysFsError>;
+
+    /// Reads and validates one Thunderbolt device. Never reads the `key` attribute.
+    fn read_thunderbolt_device(&self, sysfs_path: &str) -> Result<ThunderboltDevice, SysFsError>;
 }

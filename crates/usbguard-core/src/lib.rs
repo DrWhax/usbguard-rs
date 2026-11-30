@@ -18,6 +18,7 @@ pub mod device;
 pub mod hash;
 pub mod hid;
 pub mod policy;
+pub mod thunderbolt;
 pub mod uevent;
 pub mod usb;
 pub mod varlink;

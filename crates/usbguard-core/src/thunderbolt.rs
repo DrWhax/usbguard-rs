@@ -1,0 +1,703 @@
+//! Thunderbolt / USB4 domain and device snapshots read from `/sys/bus/thunderbolt`.
+//!
+//! Every attribute a Thunderbolt device reports about itself (`unique_id`, `vendor`,
+//! `device`, `vendor_name`, `device_name`) is attacker-controlled. Parsing is strict:
+//! names are bounded, IDs and UUIDs are validated, and host routers (route `0`) are
+//! never turned into device snapshots.
+
+use std::fmt;
+
+use crate::hash::{DeviceHash, compute_thunderbolt_hash};
+
+/// Upper bound for `vendor_name` / `device_name` in bytes.
+pub const MAX_TB_NAME_BYTES: usize = 256;
+
+/// Domain security level (`/sys/bus/thunderbolt/devices/domainN/security`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecurityLevel {
+    /// The firmware creates PCIe tunnels for every device.
+    None,
+    /// The OS approves PCIe tunnels (`authorized = 1`).
+    User,
+    /// Like `User`, plus key challenge-response (`authorized = 2`).
+    Secure,
+    /// Only DisplayPort tunnels.
+    DpOnly,
+    /// Only DisplayPort and the dock's own USB controller.
+    UsbOnly,
+    /// USB4: no PCIe tunnels at all.
+    NoPcie,
+    /// A value this version does not know.
+    Unknown,
+}
+
+impl SecurityLevel {
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim() {
+            "none" => Self::None,
+            "user" => Self::User,
+            "secure" => Self::Secure,
+            "dponly" => Self::DpOnly,
+            "usbonly" => Self::UsbOnly,
+            "nopcie" => Self::NoPcie,
+            _ => Self::Unknown,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::User => "user",
+            Self::Secure => "secure",
+            Self::DpOnly => "dponly",
+            Self::UsbOnly => "usbonly",
+            Self::NoPcie => "nopcie",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// `true` when the OS decides whether a device gets PCIe tunnels.
+    #[must_use]
+    pub const fn os_authorizes(self) -> bool {
+        matches!(self, Self::User | Self::Secure)
+    }
+
+    /// `true` when this level can create PCIe tunnels at all.
+    /// `Unknown` counts as PCIe-capable (fail closed for warnings).
+    #[must_use]
+    pub const fn allows_pcie(self) -> bool {
+        !matches!(self, Self::DpOnly | Self::UsbOnly | Self::NoPcie)
+    }
+
+    /// Why devices on this domain cannot be enforced, or `None` when they can.
+    #[must_use]
+    pub const fn not_enforceable_reason(self) -> Option<&'static str> {
+        match self {
+            Self::User | Self::Secure => None,
+            Self::None => Some("the firmware authorizes every device"),
+            Self::DpOnly | Self::UsbOnly | Self::NoPcie => Some("no PCIe tunnels at this level"),
+            Self::Unknown => Some("unknown security level"),
+        }
+    }
+}
+
+impl fmt::Display for SecurityLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThunderboltParseError {
+    InvalidName(String),
+    /// Route `0`: the host router, which is never a policy target.
+    HostRouter,
+    InvalidUuid,
+    InvalidId(&'static str),
+    InvalidAuthorized(String),
+    NameTooLong(&'static str),
+}
+
+impl fmt::Display for ThunderboltParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidName(n) => write!(f, "invalid thunderbolt device name {n:?}"),
+            Self::HostRouter => f.write_str("host router is not a device"),
+            Self::InvalidUuid => f.write_str("invalid unique_id"),
+            Self::InvalidId(which) => write!(f, "invalid {which}"),
+            Self::InvalidAuthorized(v) => write!(f, "invalid authorized value {v:?}"),
+            Self::NameTooLong(which) => write!(f, "{which} longer than {MAX_TB_NAME_BYTES} bytes"),
+        }
+    }
+}
+
+impl std::error::Error for ThunderboltParseError {}
+
+/// Parses `domainN`.
+#[must_use]
+pub fn parse_domain_name(name: &str) -> Option<u32> {
+    parse_decimal_u32(name.strip_prefix("domain")?)
+}
+
+/// Parses a router name `N-R` (domain `N` decimal, route `R` lowercase hex).
+#[must_use]
+pub fn parse_device_name(name: &str) -> Option<(u32, u64)> {
+    let (domain, route) = name.split_once('-')?;
+    let domain = parse_decimal_u32(domain)?;
+    if route.is_empty()
+        || route.len() > 16
+        || !route.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let route = u64::from_str_radix(route, 16).ok()?;
+    Some((domain, route))
+}
+
+fn parse_decimal_u32(s: &str) -> Option<u32> {
+    if s.is_empty() || s.len() > 10 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// Validates a UUID (`8-4-4-4-12` hex) and returns it in lowercase.
+#[must_use]
+pub fn normalize_uuid(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.len() != 36 {
+        return None;
+    }
+    for (i, b) in s.bytes().enumerate() {
+        let ok = if matches!(i, 8 | 13 | 18 | 23) {
+            b == b'-'
+        } else {
+            b.is_ascii_hexdigit()
+        };
+        if !ok {
+            return None;
+        }
+    }
+    Some(s.to_ascii_lowercase())
+}
+
+/// Parses a sysfs `%#x` ID (`0x8086`, or `0` for zero).
+fn parse_hex_id(raw: &str) -> Option<u16> {
+    let s = raw.trim();
+    let digits = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    if digits.is_empty() || digits.len() > 4 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u16::from_str_radix(digits, 16).ok()
+}
+
+/// Firmware boot ACL (`domainN/boot_acl`): UUIDs the firmware authorizes before the OS runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootAcl {
+    pub slots: usize,
+    /// Valid, lowercase UUIDs in use.
+    pub entries: Vec<String>,
+    /// Non-empty slots that are not valid UUIDs.
+    pub invalid_entries: usize,
+}
+
+impl BootAcl {
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        let raw = raw.trim();
+        let mut entries = Vec::new();
+        let mut invalid_entries = 0usize;
+        let mut slots = 0usize;
+        if !raw.is_empty() {
+            for slot in raw.split(',') {
+                slots = slots.saturating_add(1);
+                let slot = slot.trim();
+                if slot.is_empty() {
+                    continue;
+                }
+                match normalize_uuid(slot) {
+                    Some(u) => entries.push(u),
+                    None => invalid_entries = invalid_entries.saturating_add(1),
+                }
+            }
+        }
+        Self {
+            slots,
+            entries,
+            invalid_entries,
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.invalid_entries == 0
+    }
+}
+
+/// Raw domain attributes. `None` means the attribute does not exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawThunderboltDomain {
+    pub sysfs_path: String,
+    pub name: String,
+    pub security: String,
+    pub iommu_dma_protection: Option<String>,
+    pub deauthorization: Option<String>,
+    pub boot_acl: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThunderboltDomain {
+    pub sysfs_path: String,
+    pub name: String,
+    pub index: u32,
+    pub security: SecurityLevel,
+    pub iommu_dma_protection: bool,
+    /// Writing `authorized = 0` tears down PCIe tunnels.
+    pub deauthorization: bool,
+    /// `None`: the firmware has no boot ACL.
+    pub boot_acl: Option<BootAcl>,
+}
+
+impl ThunderboltDomain {
+    pub fn from_raw(raw: RawThunderboltDomain) -> Result<Self, ThunderboltParseError> {
+        let index =
+            parse_domain_name(&raw.name).ok_or_else(|| ThunderboltParseError::InvalidName(raw.name.clone()))?;
+        Ok(Self {
+            index,
+            security: SecurityLevel::parse(&raw.security),
+            iommu_dma_protection: raw.iommu_dma_protection.as_deref().map(str::trim) == Some("1"),
+            deauthorization: raw.deauthorization.as_deref().map(str::trim) == Some("1"),
+            boot_acl: raw.boot_acl.as_deref().map(BootAcl::parse),
+            sysfs_path: raw.sysfs_path,
+            name: raw.name,
+        })
+    }
+}
+
+/// Device `authorized` attribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Authorized {
+    /// `0`: no PCIe tunnels.
+    No,
+    /// `1`: authorized without a key challenge.
+    Yes,
+    /// `2`: authorized after a successful key challenge.
+    WithKey,
+}
+
+impl Authorized {
+    pub fn parse(raw: &str) -> Result<Self, ThunderboltParseError> {
+        match raw.trim() {
+            "0" => Ok(Self::No),
+            "1" => Ok(Self::Yes),
+            "2" => Ok(Self::WithKey),
+            other => Err(ThunderboltParseError::InvalidAuthorized(other.chars().take(16).collect())),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_authorized(self) -> bool {
+        !matches!(self, Self::No)
+    }
+
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::No => 0,
+            Self::Yes => 1,
+            Self::WithKey => 2,
+        }
+    }
+}
+
+/// Raw device attributes. `None` means the attribute does not exist (the kernel hides
+/// `vendor`, `device` and the names when they are unset).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawThunderboltDevice {
+    pub sysfs_path: String,
+    pub name: String,
+    pub authorized: String,
+    pub unique_id: String,
+    pub vendor: Option<String>,
+    pub device: Option<String>,
+    pub vendor_name: Option<String>,
+    pub device_name: Option<String>,
+    pub generation: Option<String>,
+    pub boot: Option<String>,
+    /// The `key` attribute exists (the device supports secure connect).
+    /// The key itself is never read.
+    pub key_attr_present: bool,
+}
+
+/// Validated snapshot of a Thunderbolt device (never a host router).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThunderboltDevice {
+    pub sysfs_path: String,
+    pub name: String,
+    pub domain: u32,
+    pub route: u64,
+    pub authorized: Authorized,
+    pub unique_id: String,
+    pub vendor: Option<u16>,
+    pub device: Option<u16>,
+    pub vendor_name: String,
+    pub device_name: String,
+    pub generation: Option<u8>,
+    /// The firmware authorized the device at boot and it stayed connected.
+    pub boot: bool,
+    pub key_supported: bool,
+    pub hash: DeviceHash,
+}
+
+impl ThunderboltDevice {
+    pub fn from_raw(raw: RawThunderboltDevice) -> Result<Self, ThunderboltParseError> {
+        let (domain, route) =
+            parse_device_name(&raw.name).ok_or_else(|| ThunderboltParseError::InvalidName(raw.name.clone()))?;
+        if route == 0 {
+            return Err(ThunderboltParseError::HostRouter);
+        }
+        let authorized = Authorized::parse(&raw.authorized)?;
+        let unique_id = normalize_uuid(&raw.unique_id).ok_or(ThunderboltParseError::InvalidUuid)?;
+        let vendor = match raw.vendor.as_deref() {
+            None => None,
+            Some(v) => Some(parse_hex_id(v).ok_or(ThunderboltParseError::InvalidId("vendor"))?),
+        };
+        let device = match raw.device.as_deref() {
+            None => None,
+            Some(v) => Some(parse_hex_id(v).ok_or(ThunderboltParseError::InvalidId("device"))?),
+        };
+        let vendor_name = bounded_name(raw.vendor_name, "vendor_name")?;
+        let device_name = bounded_name(raw.device_name, "device_name")?;
+        let generation = raw.generation.as_deref().and_then(|g| g.trim().parse::<u8>().ok());
+        let boot = raw.boot.as_deref().map(str::trim) == Some("1");
+        let hash = compute_thunderbolt_hash(vendor, device, &vendor_name, &device_name, &unique_id);
+        Ok(Self {
+            sysfs_path: raw.sysfs_path,
+            name: raw.name,
+            domain,
+            route,
+            authorized,
+            unique_id,
+            vendor,
+            device,
+            vendor_name,
+            device_name,
+            generation,
+            boot,
+            key_supported: raw.key_attr_present,
+            hash,
+        })
+    }
+
+    /// Hops from the host router (1 for a directly connected device).
+    #[must_use]
+    pub fn depth(&self) -> u32 {
+        route_depth(self.route)
+    }
+}
+
+/// Number of hops encoded in a route string (one byte per hop).
+#[must_use]
+pub const fn route_depth(route: u64) -> u32 {
+    let bits = 64u32.saturating_sub(route.leading_zeros());
+    bits.div_ceil(8)
+}
+
+fn bounded_name(v: Option<String>, which: &'static str) -> Result<String, ThunderboltParseError> {
+    let s = v.unwrap_or_default();
+    if s.len() > MAX_TB_NAME_BYTES {
+        return Err(ThunderboltParseError::NameTooLong(which));
+    }
+    Ok(s)
+}
+
+/// State of `boltd`, which writes the same `authorized` attributes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BoltStatus {
+    pub running: bool,
+    pub unit_installed: bool,
+    pub unit_masked: bool,
+}
+
+/// Host configuration problems that weaken Thunderbolt protection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThunderboltHostWarning {
+    SecurityNone { domain: String },
+    SecurityUnknown { domain: String },
+    NoIommuDmaProtection { domain: String },
+    BootAclNotEmpty { domain: String, uuids: Vec<String>, invalid_entries: usize },
+    BoltdRunning,
+    BoltUnitNotMasked,
+}
+
+impl fmt::Display for ThunderboltHostWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SecurityNone { domain } => write!(
+                f,
+                "{domain}: security level is none: the firmware gives every Thunderbolt device PCIe access. \
+Set Thunderbolt security to \"User Authorization\" in the firmware setup."
+            ),
+            Self::SecurityUnknown { domain } => {
+                write!(f, "{domain}: unknown security level: Thunderbolt devices are not enforced")
+            }
+            Self::NoIommuDmaProtection { domain } => write!(
+                f,
+                "{domain}: iommu_dma_protection is 0: Thunderbolt devices can DMA into all memory. \
+Enable the IOMMU (intel_iommu=on / amd_iommu=on) and kernel DMA protection in the firmware."
+            ),
+            Self::BootAclNotEmpty {
+                domain,
+                uuids,
+                invalid_entries,
+            } => {
+                write!(
+                    f,
+                    "{domain}: firmware boot_acl authorizes {} device(s) by UUID only, before usbguard-rs starts",
+                    uuids.len().saturating_add(*invalid_entries)
+                )?;
+                if !uuids.is_empty() {
+                    write!(f, ": {}", uuids.join(", "))?;
+                }
+                if *invalid_entries > 0 {
+                    write!(f, " (+{invalid_entries} invalid entr(ies))")?;
+                }
+                Ok(())
+            }
+            Self::BoltdRunning => f.write_str(
+                "boltd is running: it authorizes Thunderbolt devices on its own. \
+Run 'systemctl mask --now bolt.service'.",
+            ),
+            Self::BoltUnitNotMasked => f.write_str(
+                "bolt.service is installed and not masked: D-Bus can start boltd at any time. \
+Run 'systemctl mask --now bolt.service'.",
+            ),
+        }
+    }
+}
+
+/// Pure check of the host's Thunderbolt configuration. Returns nothing when the
+/// host has no Thunderbolt domain.
+#[must_use]
+pub fn host_warnings(domains: &[ThunderboltDomain], bolt: &BoltStatus) -> Vec<ThunderboltHostWarning> {
+    let mut out = Vec::new();
+    if domains.is_empty() {
+        return out;
+    }
+    for d in domains {
+        match d.security {
+            SecurityLevel::None => out.push(ThunderboltHostWarning::SecurityNone {
+                domain: d.name.clone(),
+            }),
+            SecurityLevel::Unknown => out.push(ThunderboltHostWarning::SecurityUnknown {
+                domain: d.name.clone(),
+            }),
+            _ => {}
+        }
+        if d.security.allows_pcie() && !d.iommu_dma_protection {
+            out.push(ThunderboltHostWarning::NoIommuDmaProtection {
+                domain: d.name.clone(),
+            });
+        }
+        if let Some(acl) = &d.boot_acl
+            && !acl.is_empty()
+        {
+            out.push(ThunderboltHostWarning::BootAclNotEmpty {
+                domain: d.name.clone(),
+                uuids: acl.entries.clone(),
+                invalid_entries: acl.invalid_entries,
+            });
+        }
+    }
+    if bolt.running {
+        out.push(ThunderboltHostWarning::BoltdRunning);
+    } else if bolt.unit_installed && !bolt.unit_masked {
+        out.push(ThunderboltHostWarning::BoltUnitNotMasked);
+    }
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    const UUID: &str = "D4030000-0080-7708-2297-B11C0A20B021";
+
+    fn raw_dev(name: &str) -> RawThunderboltDevice {
+        RawThunderboltDevice {
+            sysfs_path: format!("/devices/pci0000:00/0000:00:0d.2/domain0/0-0/{name}"),
+            name: name.into(),
+            authorized: "0\n".into(),
+            unique_id: UUID.into(),
+            vendor: Some("0x108".into()),
+            device: Some("0x2031".into()),
+            vendor_name: Some("Example Corp".into()),
+            device_name: Some("TB4 Dock".into()),
+            generation: Some("4".into()),
+            boot: Some("0".into()),
+            key_attr_present: false,
+        }
+    }
+
+    fn domain(security: &str, iommu: &str, acl: Option<&str>) -> ThunderboltDomain {
+        ThunderboltDomain::from_raw(RawThunderboltDomain {
+            sysfs_path: "/devices/pci0000:00/0000:00:0d.2/domain0".into(),
+            name: "domain0".into(),
+            security: security.into(),
+            iommu_dma_protection: Some(iommu.into()),
+            deauthorization: Some("0".into()),
+            boot_acl: acl.map(Into::into),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn parses_device_and_normalizes_uuid() {
+        let d = ThunderboltDevice::from_raw(raw_dev("0-1")).unwrap();
+        assert_eq!(d.domain, 0);
+        assert_eq!(d.route, 1);
+        assert_eq!(d.depth(), 1);
+        assert_eq!(d.authorized, Authorized::No);
+        assert_eq!(d.unique_id, UUID.to_ascii_lowercase());
+        assert_eq!(d.vendor, Some(0x0108));
+        assert_eq!(d.device, Some(0x2031));
+        assert_eq!(d.generation, Some(4));
+        assert!(!d.boot);
+    }
+
+    #[test]
+    fn host_router_is_never_a_device() {
+        assert_eq!(
+            ThunderboltDevice::from_raw(raw_dev("0-0")),
+            Err(ThunderboltParseError::HostRouter)
+        );
+        assert_eq!(
+            ThunderboltDevice::from_raw(raw_dev("3-0")),
+            Err(ThunderboltParseError::HostRouter)
+        );
+    }
+
+    #[test]
+    fn rejects_hostile_names_and_attributes() {
+        for bad in ["0-1.1", "0-0:1.1", "domain0", "-1", "0-", "0-X1", "0-1/../x", "+0-1", "0-11111111111111111"] {
+            assert!(
+                matches!(ThunderboltDevice::from_raw(raw_dev(bad)), Err(ThunderboltParseError::InvalidName(_))),
+                "{bad}"
+            );
+        }
+        let mut r = raw_dev("0-1");
+        r.unique_id = "../../etc/passwd".into();
+        assert_eq!(ThunderboltDevice::from_raw(r), Err(ThunderboltParseError::InvalidUuid));
+
+        let mut r = raw_dev("0-1");
+        r.authorized = "3".into();
+        assert!(matches!(ThunderboltDevice::from_raw(r), Err(ThunderboltParseError::InvalidAuthorized(_))));
+
+        let mut r = raw_dev("0-1");
+        r.vendor = Some("0x10000".into());
+        assert_eq!(ThunderboltDevice::from_raw(r), Err(ThunderboltParseError::InvalidId("vendor")));
+
+        let mut r = raw_dev("0-1");
+        r.device_name = Some("A".repeat(MAX_TB_NAME_BYTES + 1));
+        assert_eq!(ThunderboltDevice::from_raw(r), Err(ThunderboltParseError::NameTooLong("device_name")));
+    }
+
+    #[test]
+    fn missing_optional_attributes_are_tolerated() {
+        let mut r = raw_dev("0-301");
+        r.vendor = None;
+        r.device = None;
+        r.vendor_name = None;
+        r.device_name = None;
+        r.generation = None;
+        r.boot = None;
+        let d = ThunderboltDevice::from_raw(r).unwrap();
+        assert_eq!(d.depth(), 2);
+        assert_eq!((d.vendor, d.device), (None, None));
+        assert!(d.vendor_name.is_empty());
+    }
+
+    #[test]
+    fn hash_depends_on_identity_not_path_or_state() {
+        let a = ThunderboltDevice::from_raw(raw_dev("0-1")).unwrap();
+        let mut moved = raw_dev("0-3");
+        moved.authorized = "1".into();
+        let b = ThunderboltDevice::from_raw(moved).unwrap();
+        assert_eq!(a.hash, b.hash);
+
+        let mut other = raw_dev("0-1");
+        other.unique_id = "d4030000-0080-7708-2297-b11c0a20b022".into();
+        assert_ne!(a.hash, ThunderboltDevice::from_raw(other).unwrap().hash);
+
+        // A missing vendor must not hash like vendor 0.
+        let mut zero = raw_dev("0-1");
+        zero.vendor = Some("0".into());
+        let mut missing = raw_dev("0-1");
+        missing.vendor = None;
+        assert_ne!(
+            ThunderboltDevice::from_raw(zero).unwrap().hash,
+            ThunderboltDevice::from_raw(missing).unwrap().hash
+        );
+    }
+
+    #[test]
+    fn route_depth_counts_bytes() {
+        assert_eq!(route_depth(0), 0);
+        assert_eq!(route_depth(0x1), 1);
+        assert_eq!(route_depth(0xff), 1);
+        assert_eq!(route_depth(0x301), 2);
+        assert_eq!(route_depth(0x0102_0304_0506_0708), 8);
+    }
+
+    #[test]
+    fn boot_acl_parsing() {
+        let acl = BootAcl::parse(",,,,,,,,,,,,,,,\n");
+        assert_eq!(acl.slots, 16);
+        assert!(acl.is_empty());
+
+        let acl = BootAcl::parse(&format!("{UUID},,garbage,"));
+        assert_eq!(acl.slots, 4);
+        assert_eq!(acl.entries, vec![UUID.to_ascii_lowercase()]);
+        assert_eq!(acl.invalid_entries, 1);
+        assert!(!acl.is_empty());
+
+        assert_eq!(BootAcl::parse("").slots, 0);
+    }
+
+    #[test]
+    fn security_levels() {
+        assert!(SecurityLevel::parse("user\n").os_authorizes());
+        assert!(SecurityLevel::parse("secure").os_authorizes());
+        assert!(!SecurityLevel::parse("none").os_authorizes());
+        assert_eq!(SecurityLevel::parse("bogus"), SecurityLevel::Unknown);
+        assert!(SecurityLevel::Unknown.allows_pcie());
+        assert!(!SecurityLevel::NoPcie.allows_pcie());
+        assert!(SecurityLevel::User.not_enforceable_reason().is_none());
+        assert!(SecurityLevel::None.not_enforceable_reason().is_some());
+    }
+
+    #[test]
+    fn host_warnings_cover_reference_machine() {
+        // Reference machine: security=none, iommu_dma_protection=1, no boot_acl, no bolt.
+        let w = host_warnings(&[domain("none", "1", None)], &BoltStatus::default());
+        assert_eq!(
+            w,
+            vec![ThunderboltHostWarning::SecurityNone {
+                domain: "domain0".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn host_warnings_full() {
+        let bolt = BoltStatus {
+            running: false,
+            unit_installed: true,
+            unit_masked: false,
+        };
+        let w = host_warnings(&[domain("user", "0", Some(&format!("{UUID},")))], &bolt);
+        assert!(w.contains(&ThunderboltHostWarning::NoIommuDmaProtection {
+            domain: "domain0".into()
+        }));
+        assert!(w.iter().any(|x| matches!(x, ThunderboltHostWarning::BootAclNotEmpty { uuids, .. } if uuids.len() == 1)));
+        assert!(w.contains(&ThunderboltHostWarning::BoltUnitNotMasked));
+
+        let running = BoltStatus {
+            running: true,
+            ..bolt
+        };
+        let w = host_warnings(&[domain("user", "1", None)], &running);
+        assert_eq!(w, vec![ThunderboltHostWarning::BoltdRunning]);
+
+        // No PCIe at this level: no IOMMU warning.
+        assert!(host_warnings(&[domain("nopcie", "0", None)], &BoltStatus::default()).is_empty());
+        // No domains: no warnings, even with bolt running.
+        assert!(host_warnings(&[], &running).is_empty());
+    }
+}

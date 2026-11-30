@@ -8,6 +8,7 @@ use crate::usb::UsbDeviceId;
 
 const DEVICE_HASH_DOMAIN: &[u8] = b"usbguard-rs:device:v1";
 const PARENT_PATH_DOMAIN: &[u8] = b"usbguard-rs:parent-path:v1";
+const THUNDERBOLT_DEVICE_DOMAIN: &[u8] = b"usbguard-rs:thunderbolt-device:v1";
 
 /// Strongly-typed SHA-256 digest (`sha256:<64-hex>`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -120,6 +121,37 @@ pub fn compute_parent_path_hash(parent_sysfs_path: &str) -> DeviceHash {
     let mut h = Sha256::new();
     h.update_len_prefixed(PARENT_PATH_DOMAIN);
     h.update_len_prefixed(parent_sysfs_path.as_bytes());
+    DeviceHash(h.finalize())
+}
+
+/// Computes a domain-separated, length-prefixed fingerprint for a Thunderbolt device.
+///
+/// The separate domain prefix means a Thunderbolt hash can never equal a USB device
+/// hash. Missing IDs (the kernel hides `vendor`/`device` when they are zero) are
+/// encoded distinctly from an ID of `0`. Route, domain and authorization state are
+/// not part of the identity.
+#[must_use]
+pub fn compute_thunderbolt_hash(
+    vendor: Option<u16>,
+    device: Option<u16>,
+    vendor_name: &str,
+    device_name: &str,
+    unique_id: &str,
+) -> DeviceHash {
+    let mut h = Sha256::new();
+    h.update_len_prefixed(THUNDERBOLT_DEVICE_DOMAIN);
+    for id in [vendor, device] {
+        match id {
+            Some(v) => {
+                h.update(&[1]);
+                h.update(&v.to_le_bytes());
+            }
+            None => h.update(&[0]),
+        }
+    }
+    h.update_len_prefixed(vendor_name.as_bytes());
+    h.update_len_prefixed(device_name.as_bytes());
+    h.update_len_prefixed(unique_id.as_bytes());
     DeviceHash(h.finalize())
 }
 

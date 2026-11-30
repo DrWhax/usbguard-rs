@@ -30,6 +30,7 @@ fn main() -> ExitCode {
         Some("inspect-hid") => cmd_inspect_hid(args.get(1..).unwrap_or(&[])),
         Some("generate-policy") => cmd_generate_policy(args.get(1..).unwrap_or(&[])),
         Some("ctl") => cmd_ctl(args.get(1..).unwrap_or(&[])),
+        Some("thunderbolt") => cmd_thunderbolt(args.get(1..).unwrap_or(&[])),
         Some("version") => {
             println!("usbguard-cli {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -50,12 +51,13 @@ fn print_help() {
     println!(
         "usbguard-cli <COMMAND> [OPTIONS]\n\n\
 Commands:\n  \
-validate        <policy.toml|dir> [--strict-perms]   Schema-check and security-lint a policy\n  \
+validate        <policy.toml|dir> [--strict-perms]   Schema-check and security-lint a policy, and check the host's Thunderbolt setup\n  \
 generate-policy [--sysfs-root P] [--with-port] [--no-hash] [--output <file>]\n                                                     Generate strict v1 TOML policy from attached USB devices\n  \
 explain         <policy.toml|dir> --id VVVV:PPPP [--interfaces cc:ss:pp,...] [--name S] [--serial S] [--port P] [--hash sha256:...]\n                                                     Deterministically trace device & per-interface decision\n  \
 inspect         [--descriptor <file> --name S --serial S]\n                                                     Inspect Linux /sys USB devices or parse raw descriptor binary\n  \
 inspect-hid     <report_descriptor_file>             Parse HID 1.11 Report Descriptor for Keyboard/Mouse usages\n  \
 ctl             --socket <path> <list-devices|list-rules|audit-log|reload|override <hash> <allow|block|reject> <ttl> [reason]|allow-permanent <hash> [--with-port]>\n                                                     Send a Varlink RPC request to usbguard-daemon\n  \
+thunderbolt     list [--sysfs-root P]                List Thunderbolt/USB4 domains and devices, and check the host setup\n  \
 version                                              Show version"
     );
 }
@@ -336,6 +338,9 @@ fn cmd_validate(args: &[String]) -> ExitCode {
             for w in &warnings {
                 println!("lint warning: {w:?}");
             }
+            for w in thunderbolt_host_warnings(Path::new("/sys"), Path::new("/")) {
+                println!("host warning: thunderbolt: {w}");
+            }
             ExitCode::SUCCESS
         }
         Err(err) => {
@@ -593,4 +598,130 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Thunderbolt host warnings, or a single warning line when the domains cannot be read.
+fn thunderbolt_host_warnings(sysfs_root: &Path, root: &Path) -> Vec<String> {
+    use usbguard_sysfs::ThunderboltBackend;
+    use usbguard_sysfs::linux::LinuxSysFs;
+    use usbguard_sysfs::thunderbolt::bolt_status;
+
+    match LinuxSysFs::new(sysfs_root).list_thunderbolt_domains() {
+        Ok(domains) => usbguard_core::thunderbolt::host_warnings(&domains, &bolt_status(root))
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        Err(e) => vec![format!("cannot read Thunderbolt domains: {e}")],
+    }
+}
+
+fn cmd_thunderbolt(args: &[String]) -> ExitCode {
+    use usbguard_sysfs::ThunderboltBackend;
+    use usbguard_sysfs::linux::LinuxSysFs;
+
+    let mut sysfs_root = String::from("/sys");
+    match args.first().map(String::as_str) {
+        Some("list") => {}
+        _ => {
+            eprintln!("usage: usbguard-cli thunderbolt list [--sysfs-root P]");
+            return ExitCode::FAILURE;
+        }
+    }
+    let mut i = 1usize;
+    while let Some(arg) = args.get(i) {
+        match arg.as_str() {
+            "--sysfs-root" => {
+                let Some(v) = args.get(i.saturating_add(1)) else {
+                    eprintln!("error: --sysfs-root requires a path");
+                    return ExitCode::FAILURE;
+                };
+                sysfs_root = v.clone();
+                i = i.saturating_add(2);
+            }
+            other => {
+                eprintln!("error: unknown option '{other}'");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let sysfs = LinuxSysFs::new(&sysfs_root);
+    let domains = match sysfs.list_thunderbolt_domains() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("error: failed to read Thunderbolt domains: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if domains.is_empty() {
+        println!("no Thunderbolt/USB4 domains");
+        return ExitCode::SUCCESS;
+    }
+    let paths = match sysfs.list_thunderbolt_device_paths() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: failed to enumerate Thunderbolt devices: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut failed = false;
+    for d in &domains {
+        let enforce = match d.security.not_enforceable_reason() {
+            None => String::from("enforceable"),
+            Some(reason) => format!("not enforced: {reason}"),
+        };
+        let acl = match &d.boot_acl {
+            None => String::from("n/a"),
+            Some(acl) => format!(
+                "{}/{} used",
+                acl.entries.len().saturating_add(acl.invalid_entries),
+                acl.slots
+            ),
+        };
+        println!(
+            "{}: security={} ({enforce}) iommu_dma_protection={} deauthorization={} boot_acl={acl}",
+            d.name,
+            d.security,
+            u8::from(d.iommu_dma_protection),
+            u8::from(d.deauthorization),
+        );
+
+        let prefix = format!("{}/", d.sysfs_path);
+        let mut count = 0usize;
+        for p in paths.iter().filter(|p| p.starts_with(&prefix)) {
+            count = count.saturating_add(1);
+            match sysfs.read_thunderbolt_device(p) {
+                Ok(dev) => {
+                    let id = |v: Option<u16>| v.map_or_else(|| String::from("----"), |v| format!("{v:04x}"));
+                    println!(
+                        "  {} authorized={} boot={} gen={} id={}:{} vendor={:?} device={:?} unique_id={} key={} hash={}",
+                        dev.name,
+                        dev.authorized.as_u8(),
+                        u8::from(dev.boot),
+                        dev.generation.map_or_else(|| String::from("?"), |g| g.to_string()),
+                        id(dev.vendor),
+                        id(dev.device),
+                        dev.vendor_name,
+                        dev.device_name,
+                        dev.unique_id,
+                        if dev.key_supported { "supported" } else { "no" },
+                        dev.hash,
+                    );
+                }
+                Err(e) => {
+                    failed = true;
+                    println!("  {p}: unreadable: {e}");
+                }
+            }
+        }
+        if count == 0 {
+            println!("  (no devices connected)");
+        }
+    }
+
+    for w in thunderbolt_host_warnings(Path::new(&sysfs_root), Path::new("/")) {
+        println!("warning: {w}");
+    }
+    if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
