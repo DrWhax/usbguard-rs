@@ -216,9 +216,7 @@ On `ENOBUFS`, the daemon reconciles both USB and Thunderbolt.
 
 Both daemons write the same `authorized` attributes. The daemon therefore refuses to enforce Thunderbolt policy while `boltd` is active.
 
-- Detection at startup and on every domain event:
-  - Desktop mode: D-Bus name `org.freedesktop.bolt` has an owner.
-  - Both modes: a `/proc/*/comm` entry equals `boltd`.
+- Detection on every Thunderbolt pass, cached for 2 seconds: a process whose `/proc/<pid>/comm` is `boltd` and whose real and effective UID (from `/proc/<pid>/status`) are 0. Processes of other users do not count (security review finding). The planned D-Bus owner check for `org.freedesktop.bolt` was not implemented: the `/proc` check works in both modes.
 - When `boltd` is detected, the daemon writes a warning and an audit record, and treats Thunderbolt as `enforce = "off"`. USB enforcement continues.
 - The installation guide tells users to run `systemctl mask --now bolt.service`. `boltd` is D-Bus activated, so masking it is required.
 - `usbguard-cli validate` warns when `bolt.service` is not masked.
@@ -375,3 +373,26 @@ These must be confirmed before or during phase 2:
 2. Key enrollment happens only interactively. There is no `key = "enroll"` rule option.
 3. Listings show devices on domains that are not enforced, marked "not enforced".
 4. A device on a `secure` domain that is already authorized without a key (`authorized = 1`) while its rule says `key = "required"` counts as allowed. The daemon writes nothing and audits `authorized_without_key`. Reason: such a device was almost always authorized by the firmware (`boot_acl` or preboot), for example a Thunderbolt boot disk, and deauthorizing it could take away the root filesystem. The `boot_acl` warnings and `boot_acl = "clear"` address the remaining risk (a copied UUID in the boot ACL).
+
+## Security Review (2026-12-01)
+
+An independent review of `main..thunderbolt-authorization` (read-only, plus the author's own review) found no high-severity bypass. Findings and fixes:
+
+| # | Severity | Finding | Fix |
+| --- | --- | --- | --- |
+| 1 | Medium | Any local user could switch off Thunderbolt enforcement by naming a process `boltd`. | Only root processes count; probe cached for 2 s. |
+| 2 | Medium | A device that just failed its key check (a likely copy) was one click away from PCIe access through a temporary allow. | The daemon refuses allow overrides for it; the tray hides the buttons; the Polkit prompt warns. |
+| 3 | Low/Medium | `boot_acl = "sync"` used simpler rules than the runtime decision, and put key-only devices in the ACL on `secure` domains. | Sync leaves out UUIDs an earlier `block` rule could match, and `key = "required"` rules on `secure` domains. |
+| 4 | Low | With two attached devices of the same identity, an action could hit either. | Overrides, enrollment and permanent allows refuse an ambiguous hash. |
+| 5 | Low | Polkit prompt text was built (before authorization) with a full listing and `/proc` scan under the lock. | Lightweight lookup for the prompt; probe cached. |
+| 6 | Low | Bidi/zero-width characters in device names could fake prompt or tray text; notification bodies could carry markup. | Printable ASCII only in prompts, tray and notifications. |
+| 7 | Low | Varlink modify access silently included PCIe approvals. | Separate `--allow-thunderbolt-uid/gid` ACL. |
+| 8 | Low | Some identifiers were logged with `hide_pii`. | UUIDs redacted in Thunderbolt error records; `PermanentRuleAdded` hash redacted for Thunderbolt. Rule ids still contain the first UUID group. |
+| 9 | Info | Key buffers were cleared, not overwritten. | Overwritten (best effort); docs say best effort. |
+| 10 | Info | Challenge errors other than `EKEYREJECTED` were retried on every event. | Any challenge error is final for that connection. (`EKEYREJECTED = 129` is correct on every architecture the crate builds for.) |
+| 11 | Info | Docs described a D-Bus `boltd` check that does not exist. | Docs corrected. |
+| 12 | Info | `generate-policy --thunderbolt` could emit duplicate rule ids. | Ids de-duplicated; note for devices on unenforced domains. |
+
+Also fixed from the author's review: firmware `boot_acl` is written at most once per target per run (no NVM rewrite loop if the firmware does not keep it), and the key store refuses a parent directory that others could write.
+
+Decision: at startup, devices without an allow rule are deauthorized where supported, including firmware-authorized boot disks. This stays; the policy reference and installation guide tell users to add an allow rule for a Thunderbolt boot disk or to use `present_device_action = "keep"`.

@@ -18,7 +18,9 @@ use crate::linux::LinuxSysFs;
 use crate::oflags::{O_CLOEXEC, O_NOFOLLOW};
 use crate::{SysFsError, ThunderboltBackend};
 
-/// `EKEYREJECTED` (asm-generic): the device failed the key challenge.
+/// `EKEYREJECTED` (asm-generic): the device failed the key challenge. The value
+/// differs on mips, alpha, sparc and parisc, which this crate does not build for
+/// (see `oflags`, which refuses unknown architectures).
 const EKEYREJECTED: i32 = 129;
 
 const DEVTYPE_DOMAIN: &str = "thunderbolt_domain";
@@ -188,10 +190,7 @@ impl ThunderboltBackend for LinuxSysFs {
                 "{sysfs_path}: device has no key attribute (no secure connect)"
             )));
         }
-        let mut hex = key.to_hex();
-        let res = Self::write_attr(&dir, "key", &hex);
-        hex.clear();
-        res?;
+        write_key_attr(&dir, key)?;
         let p = dir.join("authorized");
         let write = OpenOptions::new()
             .write(true)
@@ -228,18 +227,28 @@ impl ThunderboltBackend for LinuxSysFs {
                 "{sysfs_path}: device has no key attribute (no secure connect)"
             )));
         }
-        let mut hex = key.to_hex();
-        let res = Self::write_attr(&dir, "key", &hex);
-        hex.clear();
-        res?;
+        write_key_attr(&dir, key)?;
         Self::write_attr(&dir, "authorized", "1")
     }
 }
 
+/// Writes the key's hex form to the `key` attribute, then overwrites the
+/// temporary buffer (best effort).
+fn write_key_attr(dir: &Path, key: &ThunderboltKey) -> Result<(), SysFsError> {
+    let hex = key.to_hex();
+    let res = LinuxSysFs::write_attr(dir, "key", &hex);
+    let mut bytes = hex.into_bytes();
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
+    res
+}
+
 /// Best-effort `boltd` detection. `root` is `/` on a live system.
 ///
-/// - `running`: some `/proc/<pid>/comm` is `boltd`. Under `hidepid`, unprivileged
-///   callers may not see it.
+/// - `running`: a process named `boltd` whose real and effective UID are 0. A
+///   process of another user with that name does not count, so an unprivileged
+///   user cannot switch off Thunderbolt enforcement by naming a process `boltd`.
+///   Under `hidepid`, unprivileged callers may not see it.
 /// - `unit_installed`: a `bolt.service` unit file exists in a standard unit directory.
 /// - `unit_masked`: `bolt.service` in `/etc/systemd/system` or `/run/systemd/system`
 ///   is a symlink to `/dev/null`.
@@ -279,8 +288,26 @@ fn boltd_running(proc_dir: &Path) -> bool {
         if f.take(64).read_to_end(&mut buf).is_err() {
             return false;
         }
-        buf.strip_suffix(b"\n").unwrap_or(&buf) == b"boltd"
+        buf.strip_suffix(b"\n").unwrap_or(&buf) == b"boltd" && runs_as_root(&e.path())
     })
+}
+
+/// Real and effective UID 0, from the `Uid:` line of `/proc/<pid>/status`. The
+/// owner of `/proc/<pid>` is not enough: non-dumpable processes show as root there.
+fn runs_as_root(pid_dir: &Path) -> bool {
+    let Ok(f) = fs::File::open(pid_dir.join("status")) else {
+        return false;
+    };
+    let mut buf = String::new();
+    if f.take(8192).read_to_string(&mut buf).is_err() {
+        return false;
+    }
+    buf.lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .is_some_and(|rest| {
+            let mut ids = rest.split_whitespace();
+            ids.next() == Some("0") && ids.next() == Some("0")
+        })
 }
 
 #[cfg(test)]
@@ -538,9 +565,17 @@ mod tests {
         symlink("/dev/null", t.0.join("etc/systemd/system/bolt.service")).unwrap();
         assert!(bolt_status(&t.0).unit_masked);
 
+        // An unprivileged process named boltd does not count.
+        let user = t.0.join("proc/77");
+        fs::create_dir_all(&user).unwrap();
+        write(&user, "comm", "boltd\n");
+        write(&user, "status", "Name:\tboltd\nUid:\t1000\t1000\t1000\t1000\n");
+        assert!(!bolt_status(&t.0).running);
+
         for (pid, comm) in [("1", "systemd\n"), ("42", "boltd\n"), ("self", "boltd\n")] {
             fs::create_dir_all(t.0.join("proc").join(pid)).unwrap();
             write(&t.0.join("proc").join(pid), "comm", comm);
+            write(&t.0.join("proc").join(pid), "status", "Name:\tx\nUid:\t0\t0\t0\t0\n");
         }
         assert!(bolt_status(&t.0).running);
     }

@@ -177,7 +177,7 @@ It replaces `boltd` for this. USB devices behind a dock are still controlled by 
    `iommu_dma_protection=1` in `usbguard-cli thunderbolt list` means kernel DMA protection is on.
    Otherwise add `intel_iommu=on` (or `amd_iommu=on`) to the kernel command line, and enable DMA protection in the firmware.
 
-4. Stop `boltd`. It writes the same sysfs attributes, and the daemon does not enforce Thunderbolt policy while it runs.
+4. Stop `boltd`. It writes the same sysfs attributes, and the daemon does not enforce Thunderbolt policy while a root process named `boltd` runs.
    `boltd` is started by D-Bus, so mask it:
 
    ```bash
@@ -205,6 +205,8 @@ It replaces `boltd` for this. USB devices behind a dock are still controlled by 
 
 > **Caution:** Some systems cannot take PCIe access away from a connected device (`deauthorization=0` in `thunderbolt list`).
 > There, blocking an already-authorized device takes effect only after it is unplugged, and a temporary allow lasts until unplug.
+
+> **Caution:** On systems that can take PCIe access away (`deauthorization=1`), the daemon deauthorizes connected devices that have no allow rule when it starts (`present_device_action = "apply_policy"`). If you boot from a Thunderbolt disk, add an allow rule for it before you enable the daemon, or set `present_device_action = "keep"` in `[thunderbolt]`.
 
 ## Niri Compositor Setup
 

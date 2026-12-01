@@ -281,6 +281,11 @@ impl UsbGuardApp {
                 if !tb.enforced {
                     return;
                 }
+                if tb.challenge_failed {
+                    // No allow buttons: the daemon refuses them for a device that
+                    // failed its key check (it may be a copy).
+                    return;
+                }
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     let permanent_label = if tb.is_secure() && tb.key_supported && tb.key_stored != Some(true) {

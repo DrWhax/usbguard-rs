@@ -189,7 +189,7 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
                 "temporary overrides cannot target a USB host controller",
             )));
         }
-        if self.find_thunderbolt_device(&hash).is_some() {
+        if !self.thunderbolt_devices_with_hash(&hash).is_empty() {
             return Err(SysFsError::InvalidDevice(String::from(
                 "this is a Thunderbolt device: use the Thunderbolt override instead",
             )));
@@ -525,13 +525,21 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
                     let Some(key) = self.tb_keys.load(&dev.unique_id)? else {
                         return Ok(ThunderboltOutcome::KeyMissing);
                     };
-                    match self.backend.challenge_thunderbolt(&dev.sysfs_path, &key)? {
-                        ChallengeResult::Accepted => Ok(ThunderboltOutcome::KeyVerified),
-                        ChallengeResult::Rejected => {
+                    match self.backend.challenge_thunderbolt(&dev.sysfs_path, &key) {
+                        Ok(ChallengeResult::Accepted) => Ok(ThunderboltOutcome::KeyVerified),
+                        Ok(ChallengeResult::Rejected) => {
                             // Final for this connection: never fall back to
                             // authorized = 1 or to a new enrollment.
                             self.tb_challenge_failed.insert(id);
                             Ok(ThunderboltOutcome::ChallengeFailed)
+                        }
+                        Err(SysFsError::NotFound(p)) => Err(SysFsError::NotFound(p)),
+                        Err(err) => {
+                            // Other errors (an unexpected errno from the kernel or the
+                            // firmware) are also final for this connection, so a
+                            // device cannot make the daemon challenge it on every event.
+                            self.tb_challenge_failed.insert(id);
+                            Err(err)
                         }
                     }
                 }
@@ -561,7 +569,8 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
         let Some(current) = &d.boot_acl else {
             return Ok(());
         };
-        let Some((entries, dropped)) = desired_boot_acl(tb.defaults.boot_acl, current, tb) else {
+        let secure = d.security == SecurityLevel::Secure;
+        let Some((entries, dropped)) = desired_boot_acl(tb.defaults.boot_acl, current, tb, secure) else {
             return Ok(());
         };
         if current.holds_exactly(&entries) {
@@ -614,13 +623,44 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
         decide_thunderbolt(tb, dev)
     }
 
-    /// The attached Thunderbolt device with `hash`, if any.
-    fn find_thunderbolt_device(&self, hash: &DeviceHash) -> Option<ThunderboltDevice> {
-        let paths = self.backend.list_thunderbolt_device_paths().ok()?;
+    /// Every attached Thunderbolt device with `hash`.
+    fn thunderbolt_devices_with_hash(&self, hash: &DeviceHash) -> Vec<ThunderboltDevice> {
+        let Ok(paths) = self.backend.list_thunderbolt_device_paths() else {
+            return Vec::new();
+        };
         paths
             .iter()
             .filter_map(|p| self.backend.read_thunderbolt_device(p).ok())
-            .find(|d| &d.hash == hash)
+            .filter(|d| &d.hash == hash)
+            .collect()
+    }
+
+    /// The one attached Thunderbolt device with `hash`. Two attached devices with
+    /// the same identity (for example a device and a copy of it) cannot be told
+    /// apart in a prompt, so actions on that hash are refused.
+    fn find_thunderbolt_device(&self, hash: &DeviceHash) -> Result<ThunderboltDevice, String> {
+        let mut found = self.thunderbolt_devices_with_hash(hash);
+        match found.len() {
+            0 => Err(format!("no attached Thunderbolt device matches {hash}")),
+            1 => found.pop().ok_or_else(|| String::from("internal error")),
+            n => Err(format!(
+                "{n} attached Thunderbolt devices report the same identity {hash}; \
+disconnect all but one (one of them may be a copy)"
+            )),
+        }
+    }
+
+    /// Device and domain for a Polkit prompt: no `boltd` probe, no key store.
+    pub fn thunderbolt_prompt_info(&self, hash: &DeviceHash) -> Option<(ThunderboltDevice, ThunderboltDomain, bool)> {
+        let dev = self.find_thunderbolt_device(hash).ok()?;
+        let domain = self
+            .backend
+            .list_thunderbolt_domains()
+            .ok()?
+            .into_iter()
+            .find(|d| dev.sysfs_path.starts_with(&format!("{}/", d.sysfs_path)))?;
+        let failed = self.tb_challenge_failed.contains(&(dev.sysfs_path.clone(), dev.hash));
+        Some((dev, domain, failed))
     }
 
     /// Temporary `allow` or `block` for an attached Thunderbolt device. Kept
@@ -637,8 +677,15 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
         if action == Action::Reject {
             return Err(String::from("Thunderbolt overrides are allow or block"));
         }
-        if self.find_thunderbolt_device(&hash).is_none() {
-            return Err(format!("no attached Thunderbolt device matches {hash}"));
+        let dev = self.find_thunderbolt_device(&hash)?;
+        if action == Action::Allow && self.tb_challenge_failed.contains(&(dev.sysfs_path.clone(), dev.hash)) {
+            // The device answered the key challenge wrongly: the clearest sign of a
+            // copy of an enrolled device. Do not let a temporary allow (which skips
+            // the key check) override that.
+            return Err(String::from(
+                "this device failed its key check (it may be a copy of the enrolled device); \
+reconnect it, or run `usbguard-cli thunderbolt forget` and enroll it again",
+            ));
         }
         self.tb_overrides
             .insert(hash, action, reason.clone(), ttl, now)
@@ -673,9 +720,7 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
         load_opts: PolicyLoadOptions,
         now: Instant,
     ) -> Result<String, String> {
-        let dev = self
-            .find_thunderbolt_device(&hash)
-            .ok_or_else(|| format!("no attached Thunderbolt device matches {hash}"))?;
+        let dev = self.find_thunderbolt_device(&hash)?;
         let domain = self
             .backend
             .list_thunderbolt_domains()
@@ -706,7 +751,11 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
                 self.push_audit(AuditRecord {
                     actor,
                     kind: AuditEventKind::PermanentRuleAdded {
-                        hash: hash.to_string(),
+                        hash: if self.hide_pii {
+                            String::from("<redacted>")
+                        } else {
+                            hash.to_string()
+                        },
                         rule_id: assigned.clone(),
                     },
                 });
@@ -720,6 +769,12 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
         // have authorized the device (user level).
         let _ = self.reconcile_thunderbolt(ReconcileMode::Runtime, now);
         let dev = self.find_thunderbolt_device(&hash).unwrap_or(dev);
+        if self.tb_challenge_failed.contains(&(dev.sysfs_path.clone(), dev.hash)) {
+            return Err(format!(
+                "rule {rule_id} allows the device, but it failed its key check (it may be a copy); \
+it stays blocked until reconnected"
+            ));
+        }
         let decision = decide_thunderbolt(&self.policy.thunderbolt, &dev);
         if secure_capable
             && decision.action == Action::Allow
@@ -787,11 +842,7 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
         let bolt = self.bolt_status(Instant::now());
         let domains = self.backend.list_thunderbolt_domains().map_err(|e| e.to_string())?;
         let paths = self.backend.list_thunderbolt_device_paths().map_err(|e| e.to_string())?;
-        let dev = paths
-            .iter()
-            .filter_map(|p| self.backend.read_thunderbolt_device(p).ok())
-            .find(|d| d.hash == hash)
-            .ok_or_else(|| format!("no attached Thunderbolt device matches {hash}"))?;
+        let dev = self.find_thunderbolt_device(&hash)?;
         let domain = domains
             .iter()
             .find(|d| dev.sysfs_path.starts_with(&format!("{}/", d.sysfs_path)))
@@ -874,11 +925,16 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
     }
 
     fn audit_tb_error(&mut self, path: &str, err: &SysFsError) {
+        let error = if self.hide_pii {
+            redact_uuids(&err.to_string())
+        } else {
+            err.to_string()
+        };
         let record = AuditRecord {
             actor: self.daemon_identity,
             kind: AuditEventKind::ThunderboltError {
                 sysfs_path: path.to_owned(),
-                error: err.to_string(),
+                error,
             },
         };
         self.audit_tb_change(path.to_owned(), record);
@@ -959,6 +1015,30 @@ fn parent_is_authorized(path: &str, authorized: &BTreeSet<String>) -> bool {
         Some(_) => authorized.contains(parent),
         None => false,
     }
+}
+
+/// Replaces every UUID-shaped substring (key file names, device ids) with
+/// `<redacted>`, for audit records when `hide_pii` is set.
+fn redact_uuids(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let end = i.saturating_add(36);
+        if let Some(window) = s.get(i..end)
+            && usbguard_core::thunderbolt::normalize_uuid(window).is_some()
+        {
+            out.push_str("<redacted>");
+            i = end;
+            continue;
+        }
+        let ch_len = s.get(i..).and_then(|t| t.chars().next()).map_or(1, char::len_utf8);
+        if let Some(chunk) = s.get(i..i.saturating_add(ch_len)) {
+            out.push_str(chunk);
+        }
+        i = i.saturating_add(ch_len);
+    }
+    out
 }
 
 /// Why the daemon does not enforce policy on `d`, or `None` when it does.
@@ -2170,7 +2250,7 @@ mod tests {
         fn boot_acl_sync_follows_allow_rules() {
             let mut p = policy(vec![allow("dock", DOCK_UUID, KeyMode::Required)]);
             p.thunderbolt.defaults.boot_acl = BootAclMode::Sync;
-            let m = with_acl(mock("secure", false, &[]), ",");
+            let m = with_acl(mock("user", false, &[]), ",");
             let mut r = rec(m, p.clone());
             r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
             assert_eq!(acl_writes(&r), vec![format!("{DOCK_UUID},")]);
@@ -2238,6 +2318,66 @@ mod tests {
             ));
             assert!(outcomes(&r).contains(&(DOCK.to_owned(), ThunderboltOutcome::Blocked)));
             assert!(r.audit_log().iter().any(|a| matches!(&a.kind, AuditEventKind::ThunderboltError { .. })));
+        }
+
+        #[test]
+        fn failed_key_check_cannot_be_overridden_with_a_temporary_allow() {
+            let mut r = secure_rec(
+                &[tb_dev(DOCK, DOCK_UUID, "0", true)],
+                vec![allow("dock", DOCK_UUID, KeyMode::Required)],
+            );
+            r.tb_keys.store(DOCK_UUID, &ThunderboltKey::from_bytes([0x11; 32])).unwrap();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
+            assert_eq!(outcomes(&r).last().unwrap().1, ThunderboltOutcome::ChallengeFailed);
+            let h = hash_of(&r, DOCK);
+            let res = r.set_thunderbolt_override(actor(), h, Action::Allow, Duration::from_secs(60), String::new(), Instant::now());
+            assert!(res.unwrap_err().contains("key check"));
+            assert_eq!(authorized(&r, DOCK), "0");
+            // A temporary block is still accepted.
+            r.set_thunderbolt_override(actor(), h, Action::Block, Duration::from_secs(60), String::new(), Instant::now())
+                .unwrap();
+        }
+
+        #[test]
+        fn actions_on_an_ambiguous_hash_are_refused() {
+            // Same identity on two ports: a device and a copy.
+            let other = "/devices/pci0000:00/0000:00:0d.2/domain0/0-0/0-3";
+            let dir = policy_dir("ambiguous", "version = 1\n");
+            let mut r = secure_rec(
+                &[tb_dev(DOCK, DOCK_UUID, "0", true), tb_dev(other, DOCK_UUID, "0", true)],
+                vec![allow("dock", DOCK_UUID, KeyMode::Required)],
+            );
+            let h = hash_of(&r, DOCK);
+            assert!(r.set_thunderbolt_override(actor(), h, Action::Allow, Duration::from_secs(60), String::new(), Instant::now()).is_err());
+            assert!(r.enroll_thunderbolt(actor(), h).unwrap_err().contains("same identity"));
+            assert!(r.allow_thunderbolt_permanently(actor(), h, &dir, opts(), Instant::now()).is_err());
+            assert!(r.backend().tb_writes.is_empty());
+            assert!(r.tb_keys.load(DOCK_UUID).unwrap().is_none());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn challenge_errors_are_not_retried_on_every_event() {
+            let mut r = secure_rec(
+                &[tb_dev(DOCK, DOCK_UUID, "0", true)],
+                vec![allow("dock", DOCK_UUID, KeyMode::Required)],
+            );
+            r.tb_keys.store(DOCK_UUID, &ThunderboltKey::from_bytes([0x11; 32])).unwrap();
+            r.backend.tb_fail_writes.insert(DOCK.to_owned());
+            assert!(r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).is_err());
+            r.backend.tb_fail_writes.clear();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
+            assert!(r.backend().tb_writes.is_empty(), "not challenged again while connected");
+            assert_eq!(authorized(&r, DOCK), "0");
+        }
+
+        #[test]
+        fn hide_pii_redacts_uuids_in_thunderbolt_errors() {
+            assert_eq!(
+                super::super::redact_uuids(&format!("/var/lib/x/{DOCK_UUID}.key: corrupt key file")),
+                "/var/lib/x/<redacted>.key: corrupt key file"
+            );
+            assert_eq!(super::super::redact_uuids("no uuid here ü"), "no uuid here ü");
         }
 
         #[test]

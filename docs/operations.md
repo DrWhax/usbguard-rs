@@ -21,6 +21,9 @@ usbguard-daemon [OPTIONS]
 | `--allow-read-uid <UID>` | Root only | Allow read-only Varlink calls from `<UID>`. Repeat for multiple UIDs. |
 | `--allow-modify-uid <UID>` | Root only | Allow state-changing Varlink calls from `<UID>`. Repeat for multiple UIDs. |
 | `--allow-modify-gid <GID>` | Root only | Allow state-changing Varlink calls from group `<GID>` (primary or supplementary). |
+| `--allow-thunderbolt-uid <UID>` | Root only | Allow Thunderbolt approvals over Varlink (`SetThunderboltOverride`, `AllowThunderboltPermanently`) from `<UID>`. Modify access alone does not include them, because they grant PCIe access. |
+| `--allow-thunderbolt-gid <GID>` | Root only | Same, for group `<GID>`. |
+| `--state-dir <PATH>` | `/var/lib/usbguard-rs` | State directory. Thunderbolt keys are stored in `<PATH>/thunderbolt/keys`. |
 | `--no-check-permissions` | Off | Skip the `0600` and `root` ownership check (for local testing only). |
 | `--hide-pii` | Off | Redact device serial numbers and hashes from audit logs. |
 | `--dry-run` | Off | Load and check the policy, print a summary, and exit without changes to `/sys`. |
@@ -203,8 +206,8 @@ Methods:
 - `org.usbguardrs.Manager.SetTemporaryOverride` (modify access)
 - `org.usbguardrs.Manager.AllowDevicePermanently` (modify access)
 - `org.usbguardrs.Manager.ListThunderboltDevices` (read access)
-- `org.usbguardrs.Manager.SetThunderboltOverride` (modify access; `action` is `allow` or `block`)
-- `org.usbguardrs.Manager.AllowThunderboltPermanently` (modify access)
+- `org.usbguardrs.Manager.SetThunderboltOverride` (Thunderbolt access, `--allow-thunderbolt-uid/gid`; `action` is `allow` or `block`)
+- `org.usbguardrs.Manager.AllowThunderboltPermanently` (Thunderbolt access, `--allow-thunderbolt-uid/gid`)
 
 ### D-Bus Interface (`org.usbguardrs1`)
 

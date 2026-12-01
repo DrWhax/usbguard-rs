@@ -103,6 +103,20 @@ fn main() -> ExitCode {
                 };
                 cfg.varlink_acl.modify_uids.push(v);
             }
+            "--allow-thunderbolt-uid" => {
+                let Some(v) = args.next().and_then(|s| s.parse::<u32>().ok()) else {
+                    eprintln!("error: --allow-thunderbolt-uid requires a numeric UID");
+                    return ExitCode::FAILURE;
+                };
+                cfg.varlink_acl.thunderbolt_uids.push(v);
+            }
+            "--allow-thunderbolt-gid" => {
+                let Some(v) = args.next().and_then(|s| s.parse::<u32>().ok()) else {
+                    eprintln!("error: --allow-thunderbolt-gid requires a numeric GID");
+                    return ExitCode::FAILURE;
+                };
+                cfg.varlink_acl.thunderbolt_gids.push(v);
+            }
             "--allow-modify-gid" => {
                 let Some(v) = args.next().and_then(|s| s.parse::<u32>().ok()) else {
                     eprintln!("error: --allow-modify-gid requires a numeric GID");
@@ -121,6 +135,8 @@ fn main() -> ExitCode {
 --allow-read-gid <GID>   Grant Varlink read access to GID\n  \
 --allow-modify-uid <UID> Grant Varlink modify access to UID\n  \
 --allow-modify-gid <GID> Grant Varlink modify access to GID\n  \
+--allow-thunderbolt-uid <UID> Grant Varlink Thunderbolt approval (PCIe access) to UID\n  \
+--allow-thunderbolt-gid <GID> Grant Varlink Thunderbolt approval (PCIe access) to GID\n  \
 --policy <PATH>          Path to strict TOML policy file or directory\n  \
 --sysfs-root <PATH>      Sysfs root directory (default: /sys)\n  \
 --state-dir <PATH>       State directory for Thunderbolt keys (default: /var/lib/usbguard-rs)\n  \

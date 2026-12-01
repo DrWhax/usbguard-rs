@@ -540,20 +540,28 @@ pub enum BootAclMode {
     Keep,
     /// Empty every slot.
     Clear,
-    /// Fill the slots with the `unique_id` of every `allow` rule that pins one.
-    /// Listed devices are authorized by the firmware before the OS runs, by UUID
-    /// only (no key challenge).
+    /// Fill the slots with the `unique_id` of `allow` rules that pin one and that
+    /// no earlier `block` rule could override. Listed devices are authorized by
+    /// the firmware before the OS runs, by UUID only (no key challenge), so on a
+    /// `secure` domain only `key = "none"` rules are used.
     Sync,
 }
 
 /// Target contents of a domain's boot ACL under `mode`, or `None` when nothing
 /// should be written (`keep`, or the firmware has no boot ACL). Returns one entry
 /// per slot (`""` = unused) and the UUIDs that did not fit.
+///
+/// For `sync`, a UUID is included only when the runtime decision could not block
+/// a device that reports it: its `allow` rule pins the UUID, and no earlier
+/// `block` rule pins the same UUID or pins no UUID at all (such a rule may match
+/// on other fields). On a `secure` domain (`secure_domain`), only `key = "none"`
+/// rules count, because the firmware does not check keys for boot ACL entries.
 #[must_use]
 pub fn desired_boot_acl(
     mode: BootAclMode,
     current: &BootAcl,
     policy: &ThunderboltPolicy,
+    secure_domain: bool,
 ) -> Option<(Vec<String>, Vec<String>)> {
     if current.slots == 0 {
         return None;
@@ -562,18 +570,22 @@ pub fn desired_boot_acl(
         BootAclMode::Keep => return None,
         BootAclMode::Clear => Vec::new(),
         BootAclMode::Sync => {
-            // The first rule that pins a UUID decides it (first match wins).
-            let mut decided: Vec<&str> = Vec::new();
             let mut allowed: Vec<String> = Vec::new();
-            for rule in &policy.rules {
+            for (idx, rule) in policy.rules.iter().enumerate() {
+                if rule.action != Action::Allow {
+                    continue;
+                }
                 let Some(u) = rule.unique_id.as_deref() else {
                     continue;
                 };
-                if decided.contains(&u) {
+                if secure_domain && rule.key != KeyMode::None {
                     continue;
                 }
-                decided.push(u);
-                if rule.action == Action::Allow {
+                let earlier = policy.rules.get(..idx).unwrap_or(&[]);
+                let may_be_blocked = earlier.iter().any(|r| {
+                    r.action != Action::Allow && r.unique_id.as_deref().is_none_or(|ru| ru == u)
+                });
+                if !may_be_blocked && !allowed.iter().any(|a| a == u) {
                     allowed.push(u.to_owned());
                 }
             }
@@ -1033,11 +1045,11 @@ mod tests {
     fn boot_acl_targets() {
         let current = BootAcl::parse(&format!("{UUID},,,"));
         let mut policy = ThunderboltPolicy::default();
-        assert_eq!(desired_boot_acl(BootAclMode::Keep, &current, &policy), None);
+        assert_eq!(desired_boot_acl(BootAclMode::Keep, &current, &policy, false), None);
         // No boot ACL support: nothing to write.
-        assert_eq!(desired_boot_acl(BootAclMode::Clear, &BootAcl::parse(""), &policy), None);
+        assert_eq!(desired_boot_acl(BootAclMode::Clear, &BootAcl::parse(""), &policy, false), None);
 
-        let (clear, dropped) = desired_boot_acl(BootAclMode::Clear, &current, &policy).unwrap();
+        let (clear, dropped) = desired_boot_acl(BootAclMode::Clear, &current, &policy, false).unwrap();
         assert_eq!(clear, vec![String::new(); 4]);
         assert!(dropped.is_empty());
         assert_eq!(render_boot_acl(&clear), ",,,");
@@ -1057,11 +1069,27 @@ mod tests {
             r.unique_id = Some(u(n));
             policy.rules.push(r);
         }
-        let (sync, dropped) = desired_boot_acl(BootAclMode::Sync, &current, &policy).unwrap();
+        let (sync, dropped) = desired_boot_acl(BootAclMode::Sync, &current, &policy, false).unwrap();
         assert_eq!(sync, vec![u(2), u(3), u(4), u(5)], "blocked UUID left out, 4 slots");
         assert_eq!(dropped, vec![u(6)]);
+
+        // Secure domain: rules that require a key are never put in the boot ACL.
+        let (secure, _) = desired_boot_acl(BootAclMode::Sync, &current, &policy, true).unwrap();
+        assert_eq!(secure, vec![String::new(); 4]);
+        policy.rules.get_mut(3).unwrap().key = KeyMode::None;
+        let (secure, _) = desired_boot_acl(BootAclMode::Sync, &current, &policy, true).unwrap();
+        assert_eq!(secure.first(), Some(&u(2)));
         let written = BootAcl::parse(&render_boot_acl(&sync));
         assert!(written.holds_exactly(&sync));
+
+        // A broad block rule (no UUID) before the allow rules may block any of
+        // them at runtime, so none of them goes into the boot ACL.
+        let mut broad = policy.clone();
+        let mut block_vendor = rule("block-vendor", Action::Block);
+        block_vendor.vendor_name = Some("X".into());
+        broad.rules.insert(0, block_vendor);
+        let (none, _) = desired_boot_acl(BootAclMode::Sync, &current, &broad, false).unwrap();
+        assert_eq!(none, vec![String::new(); 4]);
         // Same set, other order: no rewrite needed.
         let reordered = BootAcl::parse(&format!("{},{},{},{}", u(5), u(4), u(3), u(2)));
         assert!(reordered.holds_exactly(&sync));

@@ -833,7 +833,8 @@ fn thunderbolt_allow_rules(
     use usbguard_sysfs::ThunderboltBackend;
 
     let domains = sysfs.list_thunderbolt_domains()?;
-    let mut rules = Vec::new();
+    let mut rules: Vec<ThunderboltRule> = Vec::new();
+    let mut noted_unenforced = false;
     for p in sysfs.list_thunderbolt_device_paths()? {
         let dev = match sysfs.read_thunderbolt_device(&p) {
             Ok(d) => d,
@@ -845,10 +846,15 @@ fn thunderbolt_allow_rules(
         if !dev.authorized.is_authorized() {
             continue;
         }
-        let secure = domains
-            .iter()
-            .find(|d| p.starts_with(&format!("{}/", d.sysfs_path)))
-            .is_some_and(|d| d.security == SecurityLevel::Secure);
+        let domain = domains.iter().find(|d| p.starts_with(&format!("{}/", d.sysfs_path)));
+        let secure = domain.is_some_and(|d| d.security == SecurityLevel::Secure);
+        if !noted_unenforced && domain.is_some_and(|d| !d.security.os_authorizes()) {
+            noted_unenforced = true;
+            eprintln!(
+                "note: some devices are on a domain where the firmware authorizes every device; \
+review the generated rules: they allow whatever is connected now"
+            );
+        }
         let key = if secure && !dev.key_supported {
             KeyMode::None
         } else {
@@ -860,7 +866,14 @@ fn thunderbolt_allow_rules(
                 dev.unique_id, dev.hash
             );
         }
-        let id = format!("allow-tb-{}", dev.unique_id.split('-').next().unwrap_or("device"));
+        // The first UUID group often repeats across devices of one vendor.
+        let base = format!("allow-tb-{}", dev.unique_id.split('-').next().unwrap_or("device"));
+        let mut id = base.clone();
+        let mut n = 1u32;
+        while rules.iter().any(|r| r.id == id) {
+            id = format!("{base}-{n}");
+            n = n.saturating_add(1);
+        }
         rules.push(ThunderboltRule::from_device_allow(&dev, id, key));
     }
     Ok(rules)

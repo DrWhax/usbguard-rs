@@ -32,6 +32,10 @@ pub struct VarlinkAcl {
     pub read_gids: Vec<u32>,
     pub modify_uids: Vec<u32>,
     pub modify_gids: Vec<u32>,
+    /// Thunderbolt overrides and permanent allows (PCIe access, key enrollment).
+    /// Separate from `modify_*`, so a USB approver cannot grant PCIe access.
+    pub thunderbolt_uids: Vec<u32>,
+    pub thunderbolt_gids: Vec<u32>,
 }
 
 impl VarlinkAcl {
@@ -44,6 +48,11 @@ impl VarlinkAcl {
     #[must_use]
     pub fn can_modify(&self, creds: &PeerCredentials) -> bool {
         creds.is_authorized(&self.modify_uids, &self.modify_gids)
+    }
+
+    #[must_use]
+    pub fn can_modify_thunderbolt(&self, creds: &PeerCredentials) -> bool {
+        creds.is_authorized(&self.thunderbolt_uids, &self.thunderbolt_gids)
     }
 }
 
@@ -361,10 +370,10 @@ pub fn dispatch_varlink<B: SysFsBackend + ThunderboltBackend>(
             ttl_secs,
             reason,
         } => {
-            if !acl.can_modify(creds) {
+            if !acl.can_modify_thunderbolt(creds) {
                 return encode_error_response(
                     "org.usbguardrs.PermissionDenied",
-                    "modify access denied",
+                    "thunderbolt modify access denied (--allow-thunderbolt-uid/gid)",
                 );
             }
             let parsed_hash = match DeviceHash::parse(hash) {
@@ -386,10 +395,10 @@ pub fn dispatch_varlink<B: SysFsBackend + ThunderboltBackend>(
             }
         }
         VarlinkMethod::AllowThunderboltPermanently { hash } => {
-            if !acl.can_modify(creds) {
+            if !acl.can_modify_thunderbolt(creds) {
                 return encode_error_response(
                     "org.usbguardrs.PermissionDenied",
-                    "modify access denied",
+                    "thunderbolt modify access denied (--allow-thunderbolt-uid/gid)",
                 );
             }
             let parsed_hash = match DeviceHash::parse(hash) {
@@ -782,6 +791,7 @@ mod tests {
         let mut reconciler = Reconciler::new(MockSysFs::new(), Policy::default(), actor, false);
         let acl = VarlinkAcl {
             read_uids: vec![1000],
+            modify_uids: vec![1000],
             ..VarlinkAcl::default()
         };
         let reader = PeerCredentials {
@@ -806,6 +816,7 @@ mod tests {
                 hash: format!("sha256:{:064x}", 1),
             },
         ] {
+            // USB modify access does not grant Thunderbolt access.
             let resp = dispatch_varlink(&m, &reader, &mut reconciler, &acl, path, opts, now);
             assert!(String::from_utf8_lossy(&resp).contains("PermissionDenied"), "{m:?}");
         }

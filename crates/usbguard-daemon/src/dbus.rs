@@ -69,6 +69,15 @@ fn read_proc_primary_gid(pid: u32) -> u32 {
     u32::MAX
 }
 
+/// Device-controlled text for Polkit prompts: printable ASCII only, without
+/// quotes, markup or `$` (Polkit substitutes `$(key)`), capped at `max` chars.
+fn prompt_safe(s: &str, max: usize) -> String {
+    s.chars()
+        .filter(|c| (c.is_ascii_graphic() || *c == ' ') && !matches!(c, '"' | '<' | '>' | '&' | '$'))
+        .take(max)
+        .collect()
+}
+
 pub struct DbusManager<B: SysFsBackend + ThunderboltBackend + Send + 'static> {
     reconciler: Arc<Mutex<Reconciler<B>>>,
     limiter: Arc<Mutex<AuthRateLimiter>>,
@@ -110,14 +119,10 @@ impl<B: SysFsBackend + ThunderboltBackend + Send + 'static> DbusManager<B> {
         let Some(dev) = devices.iter().find(|d| &d.hash == hash) else {
             return String::from("(device not attached)");
         };
-        // The product string is device-controlled: strip control characters, quotes
-        // and markup, and cap its length so it cannot impersonate prompt text.
-        let name: String = dev
-            .name
-            .chars()
-            .filter(|c| !c.is_control() && !matches!(c, '"' | '<' | '>' | '&' | '$'))
-            .take(48)
-            .collect();
+        // The product string is device-controlled: keep printable ASCII only (no
+        // control, bidi or zero-width characters, no quotes or markup) and cap its
+        // length so it cannot impersonate prompt text.
+        let name = prompt_safe(&dev.name, 48);
         let mut ifaces: Vec<String> = dev.interface_classes().iter().map(ToString::to_string).collect();
         ifaces.sort();
         ifaces.dedup();
@@ -136,28 +141,25 @@ impl<B: SysFsBackend + ThunderboltBackend + Send + 'static> DbusManager<B> {
         let Ok(guard) = self.reconciler.lock() else {
             return String::from("(device state unavailable)");
         };
-        let Ok(devices) = guard.list_thunderbolt_devices(Instant::now()) else {
-            return String::from("(device list unavailable)");
-        };
-        let Some(st) = devices.iter().find(|s| &s.device.hash == hash) else {
-            return String::from("(device not attached)");
-        };
-        let clean = |s: &str| -> String {
-            s.chars()
-                .filter(|c| !c.is_control() && !matches!(c, '"' | '<' | '>' | '&' | '$'))
-                .take(32)
-                .collect()
+        // Lightweight lookup: this runs before Polkit has authorized the caller.
+        let Some((dev, domain, challenge_failed)) = guard.thunderbolt_prompt_info(hash) else {
+            return String::from("(device not attached, or more than one device with this identity)");
         };
         let id = |v: Option<u16>| v.map_or_else(|| String::from("----"), |v| format!("{v:04x}"));
         format!(
-            "Thunderbolt {}:{} \"{} {}\" ({}…) on {} (security {})",
-            id(st.device.vendor),
-            id(st.device.device),
-            clean(&st.device.vendor_name),
-            clean(&st.device.device_name),
-            st.device.unique_id.get(..8).unwrap_or(""),
-            st.domain,
-            st.security
+            "Thunderbolt {}:{} \"{} {}\" (UUID {}...) on {} (security {}){}",
+            id(dev.vendor),
+            id(dev.device),
+            prompt_safe(&dev.vendor_name, 32),
+            prompt_safe(&dev.device_name, 32),
+            dev.unique_id.get(..8).unwrap_or(""),
+            domain.name,
+            domain.security,
+            if challenge_failed {
+                " WARNING: this device FAILED its key check and may be a copy"
+            } else {
+                ""
+            }
         )
     }
 

@@ -51,13 +51,24 @@ pub struct DeviceInfo {
     pub interfaces: Vec<String>,
 }
 
+/// Device-reported text for display: printable ASCII only (no control, bidi or
+/// zero-width characters), capped, so a device cannot fake UI text or layout.
+#[must_use]
+pub fn display_safe(s: &str, max: usize) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(max)
+        .collect()
+}
+
 impl DeviceInfo {
     #[must_use]
     pub fn display_name(&self) -> String {
-        if self.name.trim().is_empty() {
-            format!("USB Device {}", self.device_id)
+        let name = display_safe(&self.name, 64);
+        if name.trim().is_empty() {
+            format!("USB Device {}", display_safe(&self.device_id, 16))
         } else {
-            self.name.clone()
+            name
         }
     }
 
@@ -140,9 +151,13 @@ pub struct ThunderboltInfo {
 impl ThunderboltInfo {
     #[must_use]
     pub fn display_name(&self) -> String {
-        let name = format!("{} {}", self.vendor_name.trim(), self.device_name.trim());
+        let name = format!(
+            "{} {}",
+            display_safe(&self.vendor_name, 32).trim(),
+            display_safe(&self.device_name, 32).trim()
+        );
         if name.trim().is_empty() {
-            format!("Thunderbolt device {}", self.device_id)
+            format!("Thunderbolt device {}", display_safe(&self.device_id, 16))
         } else {
             name.trim().to_owned()
         }
@@ -801,7 +816,7 @@ async fn notify_blocked_device(session_conn: &Connection, dev: &DeviceInfo) {
 /// the length, so a device cannot add links or fake text.
 fn sanitize_notification_text(s: &str) -> String {
     s.chars()
-        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | '&' | '"' | '\''))
+        .filter(|c| (c.is_ascii_graphic() || *c == ' ') && !matches!(c, '<' | '>' | '&' | '"' | '\''))
         .take(160)
         .collect()
 }
@@ -874,6 +889,9 @@ mod tests {
         let s = sanitize_notification_text("Dock <a href=\"x\">click</a>\n& 'more'");
         assert_eq!(s, "Dock a href=xclick/a more");
         assert_eq!(sanitize_notification_text(&"x".repeat(500)).len(), 160);
+        // Bidi override and zero-width characters are dropped.
+        assert_eq!(sanitize_notification_text("Dock\u{202e}kcod\u{200b}"), "Dockkcod");
+        assert_eq!(display_safe("A\u{202e}B\nC", 10), "ABC");
     }
 
     #[test]

@@ -208,7 +208,9 @@ impl ThunderboltKeyStore for FileKeyStore {
             .map_err(|e| SysFsError::Io(format!("{}: {e}", path.display())))?;
         let key = ThunderboltKey::parse_hex(&buf)
             .ok_or_else(|| SysFsError::Io(format!("{}: corrupt key file", path.display())));
-        buf.clear();
+        let mut bytes = buf.into_bytes();
+        bytes.fill(0);
+        std::hint::black_box(&bytes);
         key.map(Some)
     }
 
@@ -225,7 +227,9 @@ impl ThunderboltKeyStore for FileKeyStore {
         let mut content = key.to_hex();
         content.push('\n');
         let res = write_policy_atomic(&path, &content).map_err(|e| SysFsError::Io(e.to_string()));
-        content.clear();
+        let mut bytes = content.into_bytes();
+        bytes.fill(0);
+        std::hint::black_box(&bytes);
         res
     }
 

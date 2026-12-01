@@ -113,6 +113,20 @@ struct UsbGuardTray {
         ];
 
         for tb in self.blocked_thunderbolt() {
+            if tb.challenge_failed {
+                items.push(
+                    StandardItem {
+                        label: format!(
+                            "Blocked Thunderbolt: {} - key check FAILED (may be a copy)",
+                            tb.display_name()
+                        ),
+                        enabled: false,
+                        ..StandardItem::default()
+                    }
+                    .into(),
+                );
+                continue;
+            }
             let hash_tmp = tb.hash.clone();
             let hash_perm = tb.hash.clone();
             let (temp_label, ttl) = if tb.revocable {
@@ -127,7 +141,11 @@ struct UsbGuardTray {
             };
             items.push(
                 SubMenu {
-                    label: format!("Blocked Thunderbolt: {} ({})", tb.display_name(), tb.device_id),
+                    label: format!(
+                        "Blocked Thunderbolt: {} ({})",
+                        tb.display_name(),
+                        crate::client::display_safe(&tb.device_id, 16)
+                    ),
                     submenu: vec![
                         StandardItem {
                             label: String::from(temp_label),
