@@ -92,8 +92,43 @@ impl FileKeyStore {
         Ok(self.dir.join(format!("{uuid}.key")))
     }
 
+    /// The directory that holds the key directory must not let anyone else
+    /// replace it: not a symlink, owned by root (outside tests), and not writable
+    /// by group or others unless it is sticky (like `/tmp`).
+    fn check_parent(&self) -> Result<(), SysFsError> {
+        let Some(parent) = self.dir.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return Ok(());
+        };
+        let meta = match fs::symlink_metadata(parent) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(SysFsError::Io(format!("{}: {e}", parent.display()))),
+        };
+        if !meta.is_dir() {
+            return Err(SysFsError::Io(format!(
+                "{}: parent of the key store is not a directory (or is a symlink)",
+                parent.display()
+            )));
+        }
+        let sticky = meta.mode() & 0o1000 != 0;
+        if meta.mode() & 0o022 != 0 && !sticky {
+            return Err(SysFsError::Io(format!(
+                "{}: parent of the key store is writable by group or others",
+                parent.display()
+            )));
+        }
+        if self.require_root_owned && meta.uid() != 0 {
+            return Err(SysFsError::Io(format!(
+                "{}: parent of the key store must be owned by uid 0",
+                parent.display()
+            )));
+        }
+        Ok(())
+    }
+
     /// `Ok(false)` when the directory does not exist yet.
     fn check_dir(&self) -> Result<bool, SysFsError> {
+        self.check_parent()?;
         let meta = match fs::symlink_metadata(&self.dir) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -333,6 +368,21 @@ mod tests {
         fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
         symlink(&target, &file).unwrap();
         assert!(s.load(UUID).is_err(), "symlinked key file");
+    }
+
+    #[test]
+    fn writable_parent_directory_is_refused() {
+        let t = TempDir::new("parent");
+        let parent = t.0.join("thunderbolt");
+        DirBuilder::new().mode(0o700).create(&parent).unwrap();
+        let mut s = FileKeyStore::new(parent.join("keys"), false);
+        let k = s.generate().unwrap();
+        s.store(UUID, &k).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(s.load(UUID).is_err(), "anyone could swap the key directory");
+        assert!(s.store(UUID, &k).is_err());
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o1777)).unwrap();
+        assert!(s.load(UUID).is_ok(), "sticky directories cannot be swapped by others");
     }
 
     #[test]

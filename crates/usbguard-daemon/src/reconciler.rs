@@ -46,6 +46,13 @@ pub struct Reconciler<B: SysFsBackend + ThunderboltBackend> {
     audit_base_seq: usize,
     /// Detects `boltd`. Replaceable for tests.
     bolt_probe: fn() -> BoltStatus,
+    /// Last probe result. A probe scans all of `/proc`; caching it keeps a storm of
+    /// Thunderbolt uevents from turning into a storm of `/proc` scans.
+    bolt_cache: std::cell::Cell<Option<(Instant, BoltStatus)>>,
+    /// Boot ACL value written per domain during this run. A target is written at
+    /// most once: if the firmware does not keep it, the daemon reports that instead
+    /// of rewriting firmware NVM on every pass.
+    tb_boot_acl_written: BTreeMap<String, String>,
     /// Last Thunderbolt audit record per domain or device sysfs path, so that
     /// repeated passes only audit changes.
     tb_last_audit: BTreeMap<String, AuditEventKind>,
@@ -60,6 +67,9 @@ pub struct Reconciler<B: SysFsBackend + ThunderboltBackend> {
     /// USB override API (and its Polkit action) can never authorize PCIe devices.
     tb_overrides: TempOverrides,
 }
+
+/// How long a `boltd` probe result is reused.
+const BOLT_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn live_bolt_status() -> BoltStatus {
     usbguard_sysfs::thunderbolt::bolt_status(Path::new("/"))
@@ -77,6 +87,8 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
             audit_log: Vec::new(),
             audit_base_seq: 0,
             bolt_probe: live_bolt_status,
+            bolt_cache: std::cell::Cell::new(None),
+            tb_boot_acl_written: BTreeMap::new(),
             tb_last_audit: BTreeMap::new(),
             tb_keys: Box::new(DisabledKeyStore),
             tb_challenge_failed: HashSet::new(),
@@ -94,6 +106,20 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
     /// Replaces the `boltd` detector (tests).
     pub fn set_bolt_probe(&mut self, probe: fn() -> BoltStatus) {
         self.bolt_probe = probe;
+        self.bolt_cache.set(None);
+    }
+
+    /// `boltd` state, probed at most every [`BOLT_PROBE_INTERVAL`].
+    fn bolt_status(&self, now: Instant) -> BoltStatus {
+        if let Some((at, status)) = self.bolt_cache.get()
+            && now.saturating_duration_since(at) < BOLT_PROBE_INTERVAL
+            && at <= now
+        {
+            return status;
+        }
+        let status = (self.bolt_probe)();
+        self.bolt_cache.set(Some((now, status)));
+        status
     }
 
     #[must_use]
@@ -360,7 +386,7 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
             return Ok(());
         }
         let _ = self.tb_overrides.prune_expired(now);
-        let bolt = (self.bolt_probe)();
+        let bolt = self.bolt_status(now);
         let tb = self.policy.thunderbolt.clone();
 
         let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -541,8 +567,17 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
         if current.holds_exactly(&entries) {
             return Ok(());
         }
-        self.backend
-            .write_thunderbolt_boot_acl(&d.sysfs_path, &render_boot_acl(&entries))?;
+        let value = render_boot_acl(&entries);
+        if self.tb_boot_acl_written.get(&d.sysfs_path) == Some(&value) {
+            // Written before in this run, and the firmware still reports something
+            // else. Do not rewrite NVM on every pass.
+            return Err(SysFsError::Io(format!(
+                "{}: the firmware did not keep the boot ACL written earlier; not rewriting it",
+                d.name
+            )));
+        }
+        self.backend.write_thunderbolt_boot_acl(&d.sysfs_path, &value)?;
+        self.tb_boot_acl_written.insert(d.sysfs_path.clone(), value);
         self.push_audit(AuditRecord {
             actor: self.daemon_identity,
             kind: AuditEventKind::ThunderboltBootAclWritten {
@@ -705,7 +740,7 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
         if domains.is_empty() {
             return Ok(Vec::new());
         }
-        let bolt = (self.bolt_probe)();
+        let bolt = self.bolt_status(now);
         let tb = &self.policy.thunderbolt;
         let mut out = Vec::new();
         for path in self.backend.list_thunderbolt_device_paths()? {
@@ -749,7 +784,7 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
     /// fails, the previous key (or none) is restored. Returns the `unique_id`.
     pub fn enroll_thunderbolt(&mut self, actor: PeerIdentity, hash: DeviceHash) -> Result<String, String> {
         let tb = self.policy.thunderbolt.clone();
-        let bolt = (self.bolt_probe)();
+        let bolt = self.bolt_status(Instant::now());
         let domains = self.backend.list_thunderbolt_domains().map_err(|e| e.to_string())?;
         let paths = self.backend.list_thunderbolt_device_paths().map_err(|e| e.to_string())?;
         let dev = paths
@@ -2153,6 +2188,41 @@ mod tests {
                 &a.kind,
                 AuditEventKind::ThunderboltBootAclWritten { entries: 2, dropped: 1, .. }
             )));
+        }
+
+        #[test]
+        fn boot_acl_is_not_rewritten_when_firmware_ignores_it() {
+            let mut p = Policy::default();
+            p.thunderbolt.defaults.boot_acl = BootAclMode::Clear;
+            let m = with_acl(mock("user", false, &[]), &format!("{DOCK_UUID},"));
+            let mut r = rec(m, p);
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
+            // Firmware "forgets" the write.
+            r.backend.tb_domains[0].boot_acl = Some(format!("{DOCK_UUID},"));
+            for _ in 0..5 {
+                let _ = r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now());
+            }
+            assert_eq!(acl_writes(&r).len(), 1, "written once only");
+            assert!(r.audit_log().iter().any(|a| matches!(&a.kind, AuditEventKind::ThunderboltError { .. })));
+        }
+
+        #[test]
+        fn boltd_probe_is_cached() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static PROBES: AtomicUsize = AtomicUsize::new(0);
+            fn counting() -> BoltStatus {
+                PROBES.fetch_add(1, Ordering::SeqCst);
+                BoltStatus::default()
+            }
+            let mut r = rec(mock("user", false, &[tb_dev(DOCK, DOCK_UUID, "0", false)]), Policy::default());
+            r.set_bolt_probe(counting);
+            let t0 = Instant::now();
+            for i in 0..50 {
+                r.reconcile_thunderbolt(ReconcileMode::Runtime, t0 + Duration::from_millis(i)).unwrap();
+            }
+            assert_eq!(PROBES.load(Ordering::SeqCst), 1);
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, t0 + Duration::from_secs(3)).unwrap();
+            assert_eq!(PROBES.load(Ordering::SeqCst), 2);
         }
 
         #[test]

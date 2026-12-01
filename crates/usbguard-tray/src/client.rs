@@ -796,7 +796,19 @@ async fn notify_blocked_device(session_conn: &Connection, dev: &DeviceInfo) {
     notify(session_conn, &summary, &body).await;
 }
 
+/// Device-reported names go into notifications. Many notification servers render
+/// a subset of HTML in the body, so strip markup and control characters and cap
+/// the length, so a device cannot add links or fake text.
+fn sanitize_notification_text(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | '&' | '"' | '\''))
+        .take(160)
+        .collect()
+}
+
 async fn notify(session_conn: &Connection, summary: &str, body: &str) {
+    let summary = sanitize_notification_text(summary);
+    let body = sanitize_notification_text(body);
     let Ok(builder) = Builder::<zbus::Proxy<'_>>::new(session_conn)
         .destination("org.freedesktop.Notifications")
         .and_then(|b| b.path("/org/freedesktop/Notifications"))
@@ -817,8 +829,8 @@ async fn notify(session_conn: &Connection, summary: &str, body: &str) {
                 "usbguard-rs",
                 0u32,
                 "security-medium",
-                summary,
-                body,
+                summary.as_str(),
+                body.as_str(),
                 actions,
                 hints,
                 8000i32,
@@ -856,6 +868,13 @@ where
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notification_text_has_no_markup_or_control_chars() {
+        let s = sanitize_notification_text("Dock <a href=\"x\">click</a>\n& 'more'");
+        assert_eq!(s, "Dock a href=xclick/a more");
+        assert_eq!(sanitize_notification_text(&"x".repeat(500)).len(), 160);
+    }
 
     #[test]
     fn parses_daemon_thunderbolt_listing() {
