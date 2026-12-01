@@ -143,7 +143,7 @@ Run `systemctl mask --now bolt.service`.
 | `enforce` | `"auto"`, `"off"` | `"auto"` | `"auto"` enforces on every domain at security level `user` or `secure`. `"off"` never writes to Thunderbolt devices. |
 | `implicit_action` | `"block"` | `"block"` | Action for devices that match no rule. |
 | `present_device_action` | `"apply_policy"`, `"keep"` | `"apply_policy"` | Action at startup for devices that are already authorized. `"keep"` leaves them authorized until the next policy change or reconnect. |
-| `boot_acl` | `"keep"` | `"keep"` | The daemon never writes the firmware boot ACL. `usbguard-cli validate` warns when it is not empty. `"clear"` and `"sync"` are planned. |
+| `boot_acl` | `"keep"`, `"clear"`, `"sync"` | `"keep"` | The firmware boot ACL lists devices that the firmware authorizes at power-on, by UUID only and without a key check, before the daemon runs. `"keep"` never writes it; the daemon and `validate` warn while it is not empty. `"clear"` empties it. `"sync"` fills it with the `unique_id` of every `allow` rule that pins one (the first rule for a UUID decides; UUIDs that do not fit in the firmware's slots are dropped and counted in the audit log). The daemon writes only on enforced domains, and only when the ACL differs. `validate` warns about `"sync"`. Ignored when the firmware has no boot ACL. |
 
 ### The `[[thunderbolt_rules]]` Array
 

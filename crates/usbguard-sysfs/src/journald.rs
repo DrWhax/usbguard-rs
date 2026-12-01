@@ -144,6 +144,16 @@ pub fn encode_journald_payload(record: &AuditRecord) -> Vec<u8> {
             push_field(&mut buf, "USBGUARD_TTL_SECS", &ttl_secs.to_string());
             push_field(&mut buf, "USBGUARD_REASON", reason);
         }
+        AuditEventKind::ThunderboltBootAclWritten {
+            domain,
+            entries,
+            dropped,
+        } => {
+            push_field(&mut buf, "USBGUARD_EVENT", "thunderbolt_boot_acl_written");
+            push_field(&mut buf, "USBGUARD_TB_DOMAIN", domain);
+            push_field(&mut buf, "USBGUARD_TB_BOOT_ACL_ENTRIES", &entries.to_string());
+            push_field(&mut buf, "USBGUARD_TB_BOOT_ACL_DROPPED", &dropped.to_string());
+        }
         AuditEventKind::ThunderboltKeyEnrolled {
             sysfs_path,
             unique_id,

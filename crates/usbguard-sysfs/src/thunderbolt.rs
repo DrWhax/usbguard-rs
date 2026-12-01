@@ -208,6 +208,19 @@ impl ThunderboltBackend for LinuxSysFs {
         }
     }
 
+    fn write_thunderbolt_boot_acl(&mut self, domain_path: &str, value: &str) -> Result<(), SysFsError> {
+        let dir = self.resolve_device_dir(domain_path)?;
+        let uevent_txt = Self::read_attr_string(&dir, "uevent", false)?;
+        let attrs = parse_sysfs_uevent_file(&uevent_txt).unwrap_or_default();
+        if attrs.get("DEVTYPE").map(String::as_str) != Some(DEVTYPE_DOMAIN) {
+            return Err(SysFsError::InvalidDevice(format!("{domain_path}: not a {DEVTYPE_DOMAIN}")));
+        }
+        if fs::symlink_metadata(dir.join("boot_acl")).is_err() {
+            return Err(SysFsError::InvalidDevice(format!("{domain_path}: no boot_acl attribute")));
+        }
+        Self::write_attr(&dir, "boot_acl", value)
+    }
+
     fn enroll_thunderbolt(&mut self, sysfs_path: &str, key: &ThunderboltKey) -> Result<(), SysFsError> {
         let dir = self.thunderbolt_device_dir(sysfs_path)?;
         if fs::symlink_metadata(dir.join("key")).is_err() {
@@ -490,6 +503,25 @@ mod tests {
         assert!(fs_.enroll_thunderbolt(&format!("{base}/0-1"), &key).is_err());
         assert!(fs_.challenge_thunderbolt(&format!("{base}/0-1"), &key).is_err());
         assert!(!t.0.join("devices/pci0000:00/0000:00:0d.2/domain0/0-0/0-1/key").exists());
+    }
+
+    #[test]
+    fn boot_acl_write_only_to_domains() {
+        let t = TempDir::new("acl");
+        fake_sysfs(&t.0, "user", true);
+        let mut fs_ = LinuxSysFs::new(&t.0);
+        let domain = "/devices/pci0000:00/0000:00:0d.2/domain0";
+        fs::write(t.0.join("devices/pci0000:00/0000:00:0d.2/domain0/boot_acl"), "").unwrap();
+        fs_.write_thunderbolt_boot_acl(domain, ",,,").unwrap();
+        assert_eq!(
+            fs::read_to_string(t.0.join("devices/pci0000:00/0000:00:0d.2/domain0/boot_acl")).unwrap(),
+            ",,,"
+        );
+        assert!(fs_.write_thunderbolt_boot_acl(&format!("{domain}/0-0/0-1"), ",,,").is_err());
+
+        let t2 = TempDir::new("noacl2");
+        fake_sysfs(&t2.0, "user", false);
+        assert!(LinuxSysFs::new(&t2.0).write_thunderbolt_boot_acl(domain, ",").is_err());
     }
 
     #[test]

@@ -301,6 +301,9 @@ pub enum PolicyWarning {
     /// A Thunderbolt `allow` rule uses `key = "none"`: on a `secure` domain the
     /// device is authorized without the key challenge.
     ThunderboltAllowWithoutKey { rule_id: String },
+    /// `boot_acl = "sync"`: the firmware authorizes the listed devices before the
+    /// OS runs, by UUID only, without a key challenge.
+    ThunderboltBootAclSync,
 }
 
 impl Policy {
@@ -311,6 +314,9 @@ impl Policy {
         let mut warnings = Vec::new();
         if self.defaults.controller_authorized_default == ControllerAuthorizedDefault::Keep {
             warnings.push(PolicyWarning::ControllerDefaultKeep);
+        }
+        if self.thunderbolt.defaults.boot_acl == crate::thunderbolt::BootAclMode::Sync {
+            warnings.push(PolicyWarning::ThunderboltBootAclSync);
         }
         for rule in &self.thunderbolt.rules {
             if rule.action == Action::Allow {

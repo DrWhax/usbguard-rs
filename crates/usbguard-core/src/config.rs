@@ -512,12 +512,8 @@ fn parse_policy_toml_inner(input: &str, allow_defaults: bool) -> Result<Policy, 
                     "boot_acl" => {
                         tb_defaults.boot_acl = match s.as_str() {
                             "keep" => BootAclMode::Keep,
-                            "clear" | "sync" => {
-                                return Err(PolicyParseError::new(
-                                    line_no,
-                                    format!("boot_acl = '{s}' is not supported yet (only 'keep')"),
-                                ));
-                            }
+                            "clear" => BootAclMode::Clear,
+                            "sync" => BootAclMode::Sync,
                             _ => {
                                 return Err(PolicyParseError::new(
                                     line_no,
@@ -730,6 +726,8 @@ fn render_thunderbolt_defaults_toml(out: &mut String, d: &ThunderboltDefaults) {
     };
     let boot_acl = match d.boot_acl {
         BootAclMode::Keep => "keep",
+        BootAclMode::Clear => "clear",
+        BootAclMode::Sync => "sync",
     };
     out.push_str("\n[thunderbolt]\n");
     out.push_str(&format!("enforce = \"{enforce}\"\n"));
@@ -1271,6 +1269,14 @@ action = "block"
     }
 
     #[test]
+    fn boot_acl_modes_roundtrip() {
+        for mode in ["keep", "clear", "sync"] {
+            let p = parse_policy_toml(&format!("version = 1\n[thunderbolt]\nboot_acl = \"{mode}\"\n")).unwrap();
+            assert_eq!(parse_policy_toml(&render_policy_toml(&p)).unwrap(), p, "{mode}");
+        }
+    }
+
+    #[test]
     fn default_policy_renders_thunderbolt_defaults_that_roundtrip() {
         let rendered = render_policy_toml(&Policy::default());
         assert!(rendered.contains("[thunderbolt]"));
@@ -1284,7 +1290,7 @@ action = "block"
             "version = 1\n[thunderbolt]\n[thunderbolt]\n",
             "version = 1\n[thunderbolt]\nimplicit_action = \"allow\"\n",
             "version = 1\n[thunderbolt]\npresent_device_action = \"reject\"\n",
-            "version = 1\n[thunderbolt]\nboot_acl = \"clear\"\n",
+            "version = 1\n[thunderbolt]\nboot_acl = \"wipe\"\n",
             "version = 1\n[thunderbolt]\nenforce = \"maybe\"\n",
             "version = 1\n[thunderbolt]\nfoo = \"bar\"\n",
             // Rules.

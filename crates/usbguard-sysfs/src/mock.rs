@@ -250,6 +250,24 @@ impl ThunderboltBackend for MockSysFs {
         Ok(ChallengeResult::Accepted)
     }
 
+    fn write_thunderbolt_boot_acl(&mut self, domain_path: &str, value: &str) -> Result<(), SysFsError> {
+        if self.tb_fail_writes.contains(domain_path) {
+            return Err(SysFsError::Io(format!("{domain_path}: injected write failure")));
+        }
+        let domain = self
+            .tb_domains
+            .iter_mut()
+            .find(|d| d.sysfs_path == domain_path)
+            .ok_or_else(|| SysFsError::NotFound(domain_path.to_owned()))?;
+        if domain.boot_acl.is_none() {
+            return Err(SysFsError::InvalidDevice(format!("{domain_path}: no boot_acl attribute")));
+        }
+        domain.boot_acl = Some(value.to_owned());
+        self.tb_writes
+            .push((domain_path.to_owned(), "boot_acl".into(), value.to_owned()));
+        Ok(())
+    }
+
     fn enroll_thunderbolt(&mut self, sysfs_path: &str, key: &ThunderboltKey) -> Result<(), SysFsError> {
         self.check_tb_writable(sysfs_path)?;
         let raw = self

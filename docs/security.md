@@ -81,7 +81,7 @@ The daemon opens `NETLINK_KOBJECT_UEVENT` with these protections:
 
 The shipped `packaging/usbguard-rs.service` unit enables:
 
-- `ProtectSystem=strict` with write access limited to `/sys/bus/usb/devices` and `/sys/devices`.
+- `ProtectSystem=strict` with write access limited to `/sys/bus/usb/devices` and `/sys/devices`, plus `StateDirectory=usbguard-rs` (`0700`) for Thunderbolt keys.
 - `PrivateDevices=yes`, `PrivateTmp=yes`, `ProtectHome=yes`, `ProtectControlGroups=yes`, and `ProtectKernelModules=yes`.
 - `MemoryDenyWriteExecute=yes`, `NoNewPrivileges=yes`, and `IPAddressDeny=any`.
 - `RestrictAddressFamilies=AF_NETLINK AF_UNIX` and `SystemCallFilter=@system-service`.
@@ -92,6 +92,18 @@ The shipped `packaging/usbguard-rs.service` unit enables:
 - An `allow` override authorizes **all** interfaces of the device. It does not apply `allow_interfaces` restrictions.
 - An override applies to every device with the same hash, on any port, until it expires. A copy of the device with the same descriptors and serial number is also allowed.
 - Overrides never apply to USB host controllers (root hubs). The daemon rejects them, because a blocked root hub disconnects every device on the bus, including the keyboard.
+
+### Thunderbolt and USB4 Devices
+
+The daemon decides which Thunderbolt and USB4 devices get PCIe tunnels (`/sys/bus/thunderbolt/devices/*/authorized`).
+
+- **Enforced only where the firmware allows it.** Domains at security level `user` or `secure` are enforced. At `none`, the firmware authorizes every device, and the daemon only reports it. The daemon also does not write anything while `boltd` runs, or with `[thunderbolt] enforce = "off"`.
+- **Default deny.** A device that matches no `[[thunderbolt_rules]]` entry stays without PCIe tunnels. A child device is authorized only after its parent.
+- **Identity.** At level `user`, the identity is the `unique_id` the device reports. A device can copy it, like a USB serial number. At level `secure`, `key = "required"` rules authorize a device only after it answers a challenge with a 32-byte key stored in it during enrollment. A failed challenge is final for that connection: no fallback to an unchecked authorization, no automatic re-enrollment.
+- **Keys.** One root-only `0600` file per device in a `0700` directory under the state directory. Files are opened with `O_NOFOLLOW` and checked with `fstat`. A wrong mode, owner, symlink or corrupt file keeps the device blocked. Keys come from `/dev/urandom` and never appear in audit records, logs, or control-plane replies. Only an interactive approval enrolls a key; policy rules never do.
+- **Separate control plane.** Thunderbolt approvals use their own D-Bus/Varlink methods, override store, audit records and Polkit actions (`SetThunderboltOverride`, `AllowThunderboltPermanently`). The USB override method refuses Thunderbolt devices, so a Polkit rule that allows USB approvals does not allow PCIe devices.
+- **Revocation.** Taking access away from a connected device works only when the domain reports `deauthorization=1`. Otherwise a blocked device keeps its tunnels until it is unplugged, and the audit log records `revoke_unsupported`.
+- **Not covered.** Devices in the firmware boot ACL (authorized at power-on by UUID only, see `boot_acl` in the [Policy Reference](policy.md)), DMA from devices that are authorized (use the IOMMU), host-to-host XDomain links, DisplayPort, and attacks on the host controller's firmware.
 
 ## HID Report Descriptor Inspection and HID-BPF Guard
 

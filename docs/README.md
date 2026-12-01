@@ -6,10 +6,10 @@ It controls which USB devices and USB interfaces the Linux kernel authorizes.
 ## Contents
 
 - [Architecture](architecture.md): System design, crate layout, and event flow.
-- [Installation](installation.md): Build steps, Arch Linux package, and systemd service setup.
+- [Installation](installation.md): Build steps, Arch Linux package, systemd service setup, and Thunderbolt/USB4 setup.
 - [Policy Reference](policy.md): Strict v1 TOML policy format, matching rules, and file permissions.
 - [Operations Guide](operations.md): Daemon options, CLI commands, Varlink, D-Bus, and audit logs.
-- [Security Model](security.md): Security controls, HID inspection, HID-BPF guard, and fuzz testing.
+- [Security Model](security.md): Security controls, Thunderbolt/USB4 authorization, HID inspection, HID-BPF guard, and fuzz testing.
 
 ## Quick Start
 

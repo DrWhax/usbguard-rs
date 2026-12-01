@@ -38,7 +38,7 @@ interfaces = { mode = "contains_any", patterns = ["08:*:*"] }
 # enforce = "auto"                             # "auto" | "off"
 # implicit_action = "block"                    # "block" only
 # present_device_action = "apply_policy"       # "apply_policy" | "keep"
-# boot_acl = "keep"                            # "keep" only (for now)
+# boot_acl = "keep"                            # "keep" | "clear" | "sync" (firmware boot ACL)
 #
 # [[thunderbolt_rules]]
 # id = "allow-desk-dock"

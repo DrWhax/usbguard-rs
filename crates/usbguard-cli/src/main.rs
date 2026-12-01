@@ -391,7 +391,11 @@ fn cmd_validate(args: &[String]) -> ExitCode {
             for w in &warnings {
                 println!("lint warning: {w:?}");
             }
-            for w in thunderbolt_host_warnings(Path::new("/sys"), Path::new("/")) {
+            for w in thunderbolt_host_warnings(
+                Path::new("/sys"),
+                Path::new("/"),
+                policy.thunderbolt.defaults.boot_acl,
+            ) {
                 println!("host warning: thunderbolt: {w}");
             }
             ExitCode::SUCCESS
@@ -654,13 +658,17 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
 }
 
 /// Thunderbolt host warnings, or a single warning line when the domains cannot be read.
-fn thunderbolt_host_warnings(sysfs_root: &Path, root: &Path) -> Vec<String> {
+fn thunderbolt_host_warnings(
+    sysfs_root: &Path,
+    root: &Path,
+    boot_acl_mode: usbguard_core::thunderbolt::BootAclMode,
+) -> Vec<String> {
     use usbguard_sysfs::ThunderboltBackend;
     use usbguard_sysfs::linux::LinuxSysFs;
     use usbguard_sysfs::thunderbolt::bolt_status;
 
     match LinuxSysFs::new(sysfs_root).list_thunderbolt_domains() {
-        Ok(domains) => usbguard_core::thunderbolt::host_warnings(&domains, &bolt_status(root))
+        Ok(domains) => usbguard_core::thunderbolt::host_warnings(&domains, &bolt_status(root), boot_acl_mode)
             .iter()
             .map(ToString::to_string)
             .collect(),
@@ -804,7 +812,12 @@ usbguard-cli thunderbolt forget <unique_id> [--state-dir P]";
         }
     }
 
-    for w in thunderbolt_host_warnings(Path::new(&sysfs_root), Path::new("/")) {
+    // Without a policy, assume boot_acl = "keep" (the default).
+    for w in thunderbolt_host_warnings(
+        Path::new(&sysfs_root),
+        Path::new("/"),
+        usbguard_core::thunderbolt::BootAclMode::Keep,
+    ) {
         println!("warning: {w}");
     }
     if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }

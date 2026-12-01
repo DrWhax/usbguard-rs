@@ -9,8 +9,8 @@ The workspace contains five crates:
 
 | Crate | Unsafe Code | External Crates | Role |
 | --- | --- | --- | --- |
-| `usbguard-core` | Forbidden | None | USB parser, SHA-256 hash, policy engine, TOML parser, Varlink codec, HID parser, JSON audit formatter. |
-| `usbguard-sysfs` | Isolated FFI only | Optional `tokio` (`async-uevent`) | Linux `/sys` reads and writes, netlink uevent socket, peer credentials, safe policy file I/O, journald client, mock backend. |
+| `usbguard-core` | Forbidden | None | USB parser, SHA-256 hash, policy engine, TOML parser, Varlink codec, HID parser, JSON audit formatter, Thunderbolt attribute parser and policy decisions. |
+| `usbguard-sysfs` | Isolated FFI only | Optional `tokio` (`async-uevent`) | Linux `/sys` reads and writes (USB and Thunderbolt), netlink uevent socket, peer credentials, safe policy file I/O, Thunderbolt key store, journald client, mock backend. |
 | `usbguard-daemon` | Forbidden | Optional `tokio`, `zbus` (`desktop`) | Level-triggered reconciler, temporary overrides, permanent rule writer, Varlink server, D-Bus and Polkit service. |
 | `usbguard-cli` | Forbidden | None | Policy checks, policy generation, decision tracing, sysfs and HID inspection, Varlink client. |
 | `usbguard-tray` | Forbidden | `eframe`, `zbus`, `tokio`, `ksni` (Linux) | Linux StatusNotifierItem menubar icon and compact `egui` popup window for device approval. |
@@ -30,8 +30,18 @@ When the daemon starts or receives a wakeup, it runs these steps:
 6. Write the decision to sysfs (`authorized`, `remove`, and per-interface `authorized`).
 7. Emit a structured JSON audit record.
 
+Thunderbolt and USB4 devices use the same model with `/sys/bus/thunderbolt/devices` as the source of truth.
+After the USB pass, and on every Thunderbolt uevent, the daemon:
+
+1. Reads every Thunderbolt domain and decides whether it is enforced (security level `user` or `secure`, `enforce = "auto"`, `boltd` not running).
+2. On enforced domains, converges the firmware boot ACL when `boot_acl` is `"clear"` or `"sync"`.
+3. Reads every device except host routers, parents before children.
+4. Decides with the active Thunderbolt override or `[[thunderbolt_rules]]` (default block).
+5. Writes `authorized` (`1`, or the stored key and `2` on `secure` domains), or `0` where the domain supports deauthorization.
+6. Emits an audit record when a device's outcome changes.
+
 Netlink (`NETLINK_KOBJECT_UEVENT`) acts only as a wakeup trigger.
-If the kernel drops events and returns `ENOBUFS`, the daemon reconciles every device in `/sys/bus/usb/devices`.
+If the kernel drops events and returns `ENOBUFS`, the daemon reconciles every USB and Thunderbolt device.
 This design prevents missed events from leaving unauthorized devices active.
 
 ## Runtime Modes

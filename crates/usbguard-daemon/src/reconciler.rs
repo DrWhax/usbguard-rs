@@ -17,7 +17,8 @@ use usbguard_sysfs::policy_fs::{PolicyLoadOptions, append_permanent_rule, append
 use usbguard_core::thunderbolt::{
     Authorized, BoltStatus, ChallengeResult, EnforceMode, KeyMode, SecurityLevel,
     ThunderboltDecision, ThunderboltDevice, ThunderboltDeviceStatus, ThunderboltDomain,
-    ThunderboltOutcome, ThunderboltPolicy, decide_thunderbolt, parse_device_name,
+    ThunderboltOutcome, ThunderboltPolicy, decide_thunderbolt, desired_boot_acl, parse_device_name,
+    render_boot_acl,
 };
 use usbguard_sysfs::tb_keys::{DisabledKeyStore, ThunderboltKeyStore};
 use usbguard_sysfs::{SysFsBackend, SysFsError, ThunderboltBackend};
@@ -364,6 +365,7 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
 
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut enforced: Vec<ThunderboltDomain> = Vec::new();
+        let mut failures: Vec<String> = Vec::new();
         for d in domains {
             let reason = domain_not_enforced_reason(&tb, &bolt, &d);
             let record =
@@ -371,6 +373,12 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
             self.audit_tb_change(d.sysfs_path.clone(), record);
             seen.insert(d.sysfs_path.clone());
             if reason.is_none() {
+                let acl_key = format!("{}#boot_acl", d.sysfs_path);
+                seen.insert(acl_key.clone());
+                if let Err(err) = self.converge_boot_acl(&d, &tb) {
+                    self.audit_tb_error(&acl_key, &err);
+                    failures.push(format!("{} boot_acl: {err}", d.name));
+                }
                 enforced.push(d);
             }
         }
@@ -378,7 +386,6 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
         let paths = self.backend.list_thunderbolt_device_paths()?;
         // Device paths that are authorized once this pass has handled them.
         let mut authorized: BTreeSet<String> = BTreeSet::new();
-        let mut failures: Vec<String> = Vec::new();
         for path in paths {
             let Some(domain) = enforced
                 .iter()
@@ -519,6 +526,32 @@ impl<B: SysFsBackend + ThunderboltBackend> Reconciler<B> {
         } else {
             Ok(ThunderboltOutcome::RevokeUnsupported)
         }
+    }
+
+    /// Rewrites the domain's firmware boot ACL when `boot_acl = "clear"|"sync"` and
+    /// it differs from the target. Writes nothing when it already matches, so the
+    /// firmware's NVM is not rewritten on every pass.
+    fn converge_boot_acl(&mut self, d: &ThunderboltDomain, tb: &ThunderboltPolicy) -> Result<(), SysFsError> {
+        let Some(current) = &d.boot_acl else {
+            return Ok(());
+        };
+        let Some((entries, dropped)) = desired_boot_acl(tb.defaults.boot_acl, current, tb) else {
+            return Ok(());
+        };
+        if current.holds_exactly(&entries) {
+            return Ok(());
+        }
+        self.backend
+            .write_thunderbolt_boot_acl(&d.sysfs_path, &render_boot_acl(&entries))?;
+        self.push_audit(AuditRecord {
+            actor: self.daemon_identity,
+            kind: AuditEventKind::ThunderboltBootAclWritten {
+                domain: d.name.clone(),
+                entries: entries.iter().filter(|e| !e.is_empty()).count(),
+                dropped: dropped.len(),
+            },
+        });
+        Ok(())
     }
 
     /// Policy decision, or the active temporary override at runtime. An override
@@ -1361,7 +1394,7 @@ mod tests {
         use usbguard_core::audit::AuditEventKind;
         use usbguard_core::decision::DecisionSource;
         use usbguard_core::thunderbolt::{
-            BoltStatus, EnforceMode, KeyMode, RawThunderboltDevice, RawThunderboltDomain,
+            BootAclMode, BoltStatus, EnforceMode, KeyMode, RawThunderboltDevice, RawThunderboltDomain,
             ThunderboltKey, ThunderboltOutcome, ThunderboltPolicy, ThunderboltRule,
         };
         use usbguard_sysfs::mock::MemoryKeyStore;
@@ -2045,6 +2078,96 @@ mod tests {
             let json = usbguard_core::varlink::encode_thunderbolt_devices_json(&listed);
             assert!(!json.contains(&hex));
             assert!(json.contains("\"key_stored\":true"));
+        }
+
+        // ------------------------------------------------ phase 5: boot ACL
+
+        fn with_acl(mut m: MockSysFs, acl: &str) -> MockSysFs {
+            m.tb_domains[0].boot_acl = Some(acl.to_owned());
+            m
+        }
+
+        fn acl_writes(r: &Reconciler<MockSysFs>) -> Vec<String> {
+            r.backend()
+                .tb_writes
+                .iter()
+                .filter(|w| w.1 == "boot_acl")
+                .map(|w| w.2.clone())
+                .collect()
+        }
+
+        #[test]
+        fn boot_acl_keep_never_writes() {
+            let m = with_acl(mock("user", false, &[]), &format!("{DOCK_UUID},,,"));
+            let mut r = rec(m, Policy::default());
+            r.reconcile_thunderbolt(ReconcileMode::InitialEnumeration, Instant::now()).unwrap();
+            assert!(acl_writes(&r).is_empty());
+        }
+
+        #[test]
+        fn boot_acl_clear_writes_once_on_enforced_domains_only() {
+            let mut p = Policy::default();
+            p.thunderbolt.defaults.boot_acl = BootAclMode::Clear;
+
+            let m = with_acl(mock("user", false, &[]), &format!("{DOCK_UUID},,,"));
+            let mut r = rec(m, p.clone());
+            r.reconcile_thunderbolt(ReconcileMode::InitialEnumeration, Instant::now()).unwrap();
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
+            assert_eq!(acl_writes(&r), vec![String::from(",,,")], "written once, all 4 slots");
+            assert!(r.audit_log().iter().any(|a| matches!(
+                &a.kind,
+                AuditEventKind::ThunderboltBootAclWritten { entries: 0, dropped: 0, .. }
+            )));
+
+            // Not enforced (level none, or boltd running): never written.
+            let m = with_acl(mock("none", false, &[]), &format!("{DOCK_UUID},,,"));
+            let mut r = rec(m, p.clone());
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
+            assert!(acl_writes(&r).is_empty());
+            let m = with_acl(mock("user", false, &[]), &format!("{DOCK_UUID},,,"));
+            let mut r = rec(m, p);
+            r.set_bolt_probe(bolt_running);
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
+            assert!(acl_writes(&r).is_empty());
+        }
+
+        #[test]
+        fn boot_acl_sync_follows_allow_rules() {
+            let mut p = policy(vec![allow("dock", DOCK_UUID, KeyMode::Required)]);
+            p.thunderbolt.defaults.boot_acl = BootAclMode::Sync;
+            let m = with_acl(mock("secure", false, &[]), ",");
+            let mut r = rec(m, p.clone());
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
+            assert_eq!(acl_writes(&r), vec![format!("{DOCK_UUID},")]);
+            r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()).unwrap();
+            assert_eq!(acl_writes(&r).len(), 1, "already in sync");
+
+            // Policy change: a second allow rule, and a third that does not fit.
+            p.thunderbolt.rules.push(allow("child", CHILD_UUID, KeyMode::Required));
+            p.thunderbolt
+                .rules
+                .push(allow("third", "d4030000-0080-7708-2297-b11c0a20b023", KeyMode::Required));
+            r.reload_policy(p, actor(), Instant::now()).unwrap();
+            assert_eq!(acl_writes(&r).last().unwrap(), &format!("{DOCK_UUID},{CHILD_UUID}"));
+            assert!(r.audit_log().iter().any(|a| matches!(
+                &a.kind,
+                AuditEventKind::ThunderboltBootAclWritten { entries: 2, dropped: 1, .. }
+            )));
+        }
+
+        #[test]
+        fn boot_acl_write_failure_does_not_stop_the_pass() {
+            let mut p = Policy::default();
+            p.thunderbolt.defaults.boot_acl = BootAclMode::Clear;
+            let mut m = with_acl(mock("user", false, &[tb_dev(DOCK, DOCK_UUID, "0", false)]), &format!("{DOCK_UUID},"));
+            m.tb_fail_writes.insert(DOMAIN.to_owned());
+            let mut r = rec(m, p);
+            assert!(matches!(
+                r.reconcile_thunderbolt(ReconcileMode::Runtime, Instant::now()),
+                Err(SysFsError::PartialFailure(_))
+            ));
+            assert!(outcomes(&r).contains(&(DOCK.to_owned(), ThunderboltOutcome::Blocked)));
+            assert!(r.audit_log().iter().any(|a| matches!(&a.kind, AuditEventKind::ThunderboltError { .. })));
         }
 
         #[test]

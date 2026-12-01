@@ -1,6 +1,6 @@
 # Design: Thunderbolt / USB4 Device Authorization
 
-Status: phases 1–4 implemented (read-only reporting, `user` enforcement, `secure` mode, control plane and tray). Phases 5 (`boot_acl` clear/sync) and 6 (remaining docs) are not implemented.
+Status: all six phases implemented. Open: the hardware checks under "Facts to Verify".
 
 ## Goal
 
@@ -313,8 +313,8 @@ Each phase ends with tests passing and can be merged on its own.
 2. **`user` enforcement.** Policy sections, reconciler pass, uevents, audit, `boltd` detection, systemd changes. **Done.** On `secure` domains, `key = "none"` rules work; `key = "required"` rules leave the device blocked with outcome `key_missing` until phase 3. No systemd change was needed: writes resolve under `/sys/devices`, which is already in `ReadWritePaths`. USB permanent-rule writes keep `[thunderbolt]` and `[[thunderbolt_rules]]` (they re-render the whole file or drop-in), with a test.
 3. **`secure` mode.** Key store, enrollment, challenge, `forget`. **Done**; enrollment is reachable through phase 4's `AllowThunderboltPermanently`.
 4. **Control plane.** D-Bus, Varlink, Polkit, CLI `allow`/`block`, `generate-policy --thunderbolt`, tray. **Done.**
-5. **`boot_acl`.** `clear` and `sync`.
-6. **Docs.**
+5. **`boot_acl`.** `clear` and `sync`. **Done.** The daemon writes one entry per firmware slot (the kernel rejects other counts), only on enforced domains, and only when the set of UUIDs differs, so the firmware NVM is not rewritten on every pass. `sync` takes the UUIDs of `allow` rules in rule order (the first rule for a UUID decides) and records dropped UUIDs in `thunderbolt_boot_acl_written`. Host warnings about a non-empty ACL appear only with `keep`; `validate` warns about `sync`.
+6. **Docs.** **Done**: installation guide (firmware level, IOMMU, masking `bolt.service`, enrollment, `boot_acl`, `thunderbolt.xdomain=0`), security model, architecture, policy reference, operations guide, README.
 
 ## Tests
 

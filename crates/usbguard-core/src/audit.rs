@@ -64,6 +64,14 @@ pub enum AuditEventKind {
         ttl_secs: u64,
         reason: String,
     },
+    /// The daemon rewrote a domain's firmware boot ACL (`boot_acl = "clear"|"sync"`).
+    ThunderboltBootAclWritten {
+        domain: String,
+        /// UUIDs now in the ACL.
+        entries: usize,
+        /// Allowed UUIDs that did not fit in the firmware's slots.
+        dropped: usize,
+    },
     /// A secure-connect key was generated, stored and written to a device.
     ThunderboltKeyEnrolled {
         sysfs_path: String,
@@ -297,6 +305,19 @@ impl AuditRecord {
                 out.push_str(&ttl_secs.to_string());
                 out.push_str(",\"reason\":");
                 push_json_string(&mut out, reason);
+                out.push('}');
+            }
+            AuditEventKind::ThunderboltBootAclWritten {
+                domain,
+                entries,
+                dropped,
+            } => {
+                out.push_str("{\"type\":\"thunderbolt_boot_acl_written\",\"domain\":");
+                push_json_string(&mut out, domain);
+                out.push_str(",\"entries\":");
+                out.push_str(&entries.to_string());
+                out.push_str(",\"dropped\":");
+                out.push_str(&dropped.to_string());
                 out.push('}');
             }
             AuditEventKind::ThunderboltKeyEnrolled {

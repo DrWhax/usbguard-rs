@@ -25,6 +25,11 @@ usbguard-cli ctl --socket /run/usbguard-rs/control.sock list-rules
 usbguard-cli ctl --socket /run/usbguard-rs/control.sock audit-log
 usbguard-cli ctl --socket /run/usbguard-rs/control.sock reload
 usbguard-cli ctl --socket /run/usbguard-rs/control.sock override <hash> allow 300
+
+# Thunderbolt/USB4: domains, devices and host warnings; approve devices through the daemon
+usbguard-cli thunderbolt list
+usbguard-cli ctl --socket /run/usbguard-rs/control.sock tb-list
+usbguard-cli ctl --socket /run/usbguard-rs/control.sock tb-allow-permanent <hash>
 ```
 
 ## Known Limitations
@@ -35,6 +40,8 @@ usbguard-cli ctl --socket /run/usbguard-rs/control.sock override <hash> allow 30
   Add a driver only if you trust it: a HID driver can put a keyboard back into the report descriptor after the guard has removed it.
 - **A temporary "allow" override is broad.** It authorizes **all** interfaces of the device (it ignores `allow_interfaces`). It also applies to every device with the same hash, on any port, until it expires. A copy of the device with the same descriptors and serial number is allowed too.
 - **Any active local user can list devices over D-Bus.** `org.usbguardrs1.Manager.ListDevices` is `allow_active=yes`, so users in an active session can read device serial numbers and hashes without a password. This stays as-is because the tray's background refresh depends on it. Changing it to `auth_admin_keep` makes the tray prompt for a password.
+
+- **Thunderbolt enforcement depends on the firmware.** At security level `none` (common default) the firmware authorizes every Thunderbolt device and `usbguard-rs` can only report it. At level `user`, a device can copy the UUID of an allowed device; only level `secure` checks a key. Many systems cannot take PCIe access away from a connected device: a block then takes effect at the next connection. See [Installation](docs/installation.md#thunderbolt-and-usb4-setup).
 
 See [Security Model](docs/security.md) for details.
 

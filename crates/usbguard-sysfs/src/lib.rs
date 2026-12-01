@@ -154,4 +154,8 @@ pub trait ThunderboltBackend {
     /// Secure-connect enrollment: writes `key`, then `authorized = 1`, so the
     /// device stores the key in its NVM and gets PCIe tunnels.
     fn enroll_thunderbolt(&mut self, sysfs_path: &str, key: &ThunderboltKey) -> Result<(), SysFsError>;
+
+    /// Writes a domain's firmware `boot_acl`. `value` must hold exactly one
+    /// comma-separated entry per slot (see `render_boot_acl`).
+    fn write_thunderbolt_boot_acl(&mut self, domain_path: &str, value: &str) -> Result<(), SysFsError>;
 }

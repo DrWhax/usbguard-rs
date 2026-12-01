@@ -219,6 +219,20 @@ impl BootAcl {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty() && self.invalid_entries == 0
     }
+
+    /// Whether the ACL already holds exactly the UUIDs in `entries` (order and
+    /// empty slots ignored; the firmware treats the slots as a set).
+    #[must_use]
+    pub fn holds_exactly(&self, entries: &[String]) -> bool {
+        if self.invalid_entries != 0 {
+            return false;
+        }
+        let mut want: Vec<&str> = entries.iter().map(String::as_str).filter(|e| !e.is_empty()).collect();
+        let mut have: Vec<&str> = self.entries.iter().map(String::as_str).collect();
+        want.sort_unstable();
+        have.sort_unstable();
+        want == have
+    }
 }
 
 /// Raw domain attributes. `None` means the attribute does not exist.
@@ -464,9 +478,14 @@ Run 'systemctl mask --now bolt.service'.",
 }
 
 /// Pure check of the host's Thunderbolt configuration. Returns nothing when the
-/// host has no Thunderbolt domain.
+/// host has no Thunderbolt domain. `boot_acl_mode` is the policy's setting: a
+/// non-empty boot ACL is reported only with `keep` (the daemon rewrites it otherwise).
 #[must_use]
-pub fn host_warnings(domains: &[ThunderboltDomain], bolt: &BoltStatus) -> Vec<ThunderboltHostWarning> {
+pub fn host_warnings(
+    domains: &[ThunderboltDomain],
+    bolt: &BoltStatus,
+    boot_acl_mode: BootAclMode,
+) -> Vec<ThunderboltHostWarning> {
     let mut out = Vec::new();
     if domains.is_empty() {
         return out;
@@ -486,7 +505,8 @@ pub fn host_warnings(domains: &[ThunderboltDomain], bolt: &BoltStatus) -> Vec<Th
                 domain: d.name.clone(),
             });
         }
-        if let Some(acl) = &d.boot_acl
+        if boot_acl_mode == BootAclMode::Keep
+            && let Some(acl) = &d.boot_acl
             && !acl.is_empty()
         {
             out.push(ThunderboltHostWarning::BootAclNotEmpty {
@@ -513,11 +533,64 @@ pub enum EnforceMode {
     Off,
 }
 
-/// `[thunderbolt] boot_acl`. Only `keep` is implemented so far.
+/// `[thunderbolt] boot_acl`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootAclMode {
     /// Never write the firmware boot ACL.
     Keep,
+    /// Empty every slot.
+    Clear,
+    /// Fill the slots with the `unique_id` of every `allow` rule that pins one.
+    /// Listed devices are authorized by the firmware before the OS runs, by UUID
+    /// only (no key challenge).
+    Sync,
+}
+
+/// Target contents of a domain's boot ACL under `mode`, or `None` when nothing
+/// should be written (`keep`, or the firmware has no boot ACL). Returns one entry
+/// per slot (`""` = unused) and the UUIDs that did not fit.
+#[must_use]
+pub fn desired_boot_acl(
+    mode: BootAclMode,
+    current: &BootAcl,
+    policy: &ThunderboltPolicy,
+) -> Option<(Vec<String>, Vec<String>)> {
+    if current.slots == 0 {
+        return None;
+    }
+    let uuids: Vec<String> = match mode {
+        BootAclMode::Keep => return None,
+        BootAclMode::Clear => Vec::new(),
+        BootAclMode::Sync => {
+            // The first rule that pins a UUID decides it (first match wins).
+            let mut decided: Vec<&str> = Vec::new();
+            let mut allowed: Vec<String> = Vec::new();
+            for rule in &policy.rules {
+                let Some(u) = rule.unique_id.as_deref() else {
+                    continue;
+                };
+                if decided.contains(&u) {
+                    continue;
+                }
+                decided.push(u);
+                if rule.action == Action::Allow {
+                    allowed.push(u.to_owned());
+                }
+            }
+            allowed
+        }
+    };
+    let dropped = uuids.get(current.slots..).unwrap_or(&[]).to_vec();
+    let mut entries: Vec<String> = uuids.into_iter().take(current.slots).collect();
+    entries.resize(current.slots, String::new());
+    Some((entries, dropped))
+}
+
+/// The `boot_acl` value to write: every slot, comma-separated (the kernel
+/// requires exactly one entry per slot).
+#[must_use]
+pub fn render_boot_acl(entries: &[String]) -> String {
+    entries.join(",")
 }
 
 /// `[thunderbolt]` section.
@@ -957,6 +1030,44 @@ mod tests {
     }
 
     #[test]
+    fn boot_acl_targets() {
+        let current = BootAcl::parse(&format!("{UUID},,,"));
+        let mut policy = ThunderboltPolicy::default();
+        assert_eq!(desired_boot_acl(BootAclMode::Keep, &current, &policy), None);
+        // No boot ACL support: nothing to write.
+        assert_eq!(desired_boot_acl(BootAclMode::Clear, &BootAcl::parse(""), &policy), None);
+
+        let (clear, dropped) = desired_boot_acl(BootAclMode::Clear, &current, &policy).unwrap();
+        assert_eq!(clear, vec![String::new(); 4]);
+        assert!(dropped.is_empty());
+        assert_eq!(render_boot_acl(&clear), ",,,");
+        assert!(!current.holds_exactly(&clear));
+        assert!(BootAcl::parse(",,,").holds_exactly(&clear));
+
+        let u = |n: u32| format!("d4030000-0080-7708-2297-{n:012x}");
+        let mut block_first = rule("b", Action::Block);
+        block_first.unique_id = Some(u(1));
+        let mut allow_shadowed = rule("a1", Action::Allow);
+        allow_shadowed.unique_id = Some(u(1));
+        let mut no_uuid = rule("a2", Action::Allow);
+        no_uuid.vendor_id = Some(1);
+        policy.rules = vec![block_first, allow_shadowed, no_uuid];
+        for n in 2..=6 {
+            let mut r = rule(&format!("r{n}"), Action::Allow);
+            r.unique_id = Some(u(n));
+            policy.rules.push(r);
+        }
+        let (sync, dropped) = desired_boot_acl(BootAclMode::Sync, &current, &policy).unwrap();
+        assert_eq!(sync, vec![u(2), u(3), u(4), u(5)], "blocked UUID left out, 4 slots");
+        assert_eq!(dropped, vec![u(6)]);
+        let written = BootAcl::parse(&render_boot_acl(&sync));
+        assert!(written.holds_exactly(&sync));
+        // Same set, other order: no rewrite needed.
+        let reordered = BootAcl::parse(&format!("{},{},{},{}", u(5), u(4), u(3), u(2)));
+        assert!(reordered.holds_exactly(&sync));
+    }
+
+    #[test]
     fn security_levels() {
         assert!(SecurityLevel::parse("user\n").os_authorizes());
         assert!(SecurityLevel::parse("secure").os_authorizes());
@@ -1036,7 +1147,7 @@ mod tests {
     #[test]
     fn host_warnings_cover_reference_machine() {
         // Reference machine: security=none, iommu_dma_protection=1, no boot_acl, no bolt.
-        let w = host_warnings(&[domain("none", "1", None)], &BoltStatus::default());
+        let w = host_warnings(&[domain("none", "1", None)], &BoltStatus::default(), BootAclMode::Keep);
         assert_eq!(
             w,
             vec![ThunderboltHostWarning::SecurityNone {
@@ -1052,7 +1163,7 @@ mod tests {
             unit_installed: true,
             unit_masked: false,
         };
-        let w = host_warnings(&[domain("user", "0", Some(&format!("{UUID},")))], &bolt);
+        let w = host_warnings(&[domain("user", "0", Some(&format!("{UUID},")))], &bolt, BootAclMode::Keep);
         assert!(w.contains(&ThunderboltHostWarning::NoIommuDmaProtection {
             domain: "domain0".into()
         }));
@@ -1063,12 +1174,16 @@ mod tests {
             running: true,
             ..bolt
         };
-        let w = host_warnings(&[domain("user", "1", None)], &running);
+        let w = host_warnings(&[domain("user", "1", None)], &running, BootAclMode::Keep);
         assert_eq!(w, vec![ThunderboltHostWarning::BoltdRunning]);
 
+        // The daemon rewrites the boot ACL with clear/sync: no warning then.
+        let acl = format!("{UUID},");
+        assert!(host_warnings(&[domain("user", "1", Some(&acl))], &BoltStatus::default(), BootAclMode::Clear).is_empty());
+
         // No PCIe at this level: no IOMMU warning.
-        assert!(host_warnings(&[domain("nopcie", "0", None)], &BoltStatus::default()).is_empty());
+        assert!(host_warnings(&[domain("nopcie", "0", None)], &BoltStatus::default(), BootAclMode::Keep).is_empty());
         // No domains: no warnings, even with bolt running.
-        assert!(host_warnings(&[], &running).is_empty());
+        assert!(host_warnings(&[], &running, BootAclMode::Keep).is_empty());
     }
 }

@@ -154,7 +154,7 @@ fn main() -> ExitCode {
         eprintln!("warning: {warning:?}");
     }
     warn_if_kernel_authorizes_by_default(&cfg.sysfs_root);
-    report_thunderbolt_state(&cfg.sysfs_root);
+    report_thunderbolt_state(&cfg.sysfs_root, policy.thunderbolt.defaults.boot_acl);
 
     if cfg.dry_run {
         println!(
@@ -428,7 +428,10 @@ usbcore.authorized_default=0 (or 2 to trust internal ports) to the kernel comman
 /// Reports each Thunderbolt/USB4 domain and warns about host settings that weaken
 /// Thunderbolt protection (security level `none`, no IOMMU DMA protection, a firmware
 /// `boot_acl`, `boltd`). Read-only: the daemon does not authorize Thunderbolt devices.
-fn report_thunderbolt_state(sysfs_root: &std::path::Path) {
+fn report_thunderbolt_state(
+    sysfs_root: &std::path::Path,
+    boot_acl_mode: usbguard_core::thunderbolt::BootAclMode,
+) {
     use usbguard_sysfs::ThunderboltBackend;
     use usbguard_sysfs::linux::LinuxSysFs;
 
@@ -453,7 +456,7 @@ fn report_thunderbolt_state(sysfs_root: &std::path::Path) {
         );
     }
     let bolt = usbguard_sysfs::thunderbolt::bolt_status(std::path::Path::new("/"));
-    for w in usbguard_core::thunderbolt::host_warnings(&domains, &bolt) {
+    for w in usbguard_core::thunderbolt::host_warnings(&domains, &bolt, boot_acl_mode) {
         eprintln!("warning: thunderbolt: {w}");
     }
 }
