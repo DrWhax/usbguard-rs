@@ -185,6 +185,7 @@ usbguard-tray --session-bus
 - An amber shield with a red dot shows that one or more USB devices wait for approval.
 - Left-click the tray icon to show or hide the popup window.
 - Right-click the tray icon to approve blocked devices directly from the menubar (`Allow for 15 minutes`, `Allow for 1 hour`, `Allow permanently`, or `Reject device`).
+- See the [Thunderbolt guide](thunderbolt.md) for the full approval procedures.
 - Thunderbolt and USB4 devices have their own section at the top of the Devices tab, labelled as PCIe access. Devices on domains the daemon does not enforce are shown as `NOT ENFORCED`, with the reason and no buttons.
 - For a blocked Thunderbolt device: `Allow 1h` (or `Allow until unplugged` when the computer cannot revoke Thunderbolt access) and `Allow Permanently` (`+ enroll key` on a `secure` domain). An allowed device that can be revoked also has `Block 1h`. These use separate Polkit actions from the USB buttons.
 - When you click `Allow Permanently`, the daemon reads the live device from `/sys`, builds a strict hash-pinned and exact-interface rule, writes it atomically with mode `0600` (into `90-gui-allowed.toml` for a policy directory or into `policy.toml` for a single file), reloads policy, and authorizes the device.

@@ -9,6 +9,7 @@ It controls which USB devices and USB interfaces the Linux kernel authorizes.
 - [Installation](installation.md): Build steps, Arch Linux package, systemd service setup, and Thunderbolt/USB4 setup.
 - [Policy Reference](policy.md): Strict v1 TOML policy format, matching rules, and file permissions.
 - [Operations Guide](operations.md): Daemon options, CLI commands, Varlink, D-Bus, and audit logs.
+- [Thunderbolt and USB4 Devices](thunderbolt.md): Setup, approval, keys, troubleshooting (experimental).
 - [Security Model](security.md): Security controls, Thunderbolt/USB4 authorization, HID inspection, HID-BPF guard, and fuzz testing.
 
 ## Quick Start

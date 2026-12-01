@@ -152,61 +152,25 @@ This build enables `--desktop` (D-Bus, asynchronous Polkit, asynchronous Varlink
 
 ## Thunderbolt and USB4 Setup
 
-`usbguard-rs` can decide which Thunderbolt and USB4 devices (docks, eGPUs, external NVMe enclosures) get PCIe access.
-It replaces `boltd` for this. USB devices behind a dock are still controlled by the USB policy.
+Do these steps only if the computer has Thunderbolt or USB4 ports.
+The [Thunderbolt guide](thunderbolt.md) gives the full procedure and tells you how to approve devices.
 
-1. Check what the firmware allows.
+1. Show the security level of each Thunderbolt domain:
 
    ```bash
    usbguard-cli thunderbolt list
    ```
 
-   Each domain shows its security level:
-
-   | Level | Result |
-   | --- | --- |
-   | `none` | The firmware gives every device PCIe access. `usbguard-rs` cannot enforce anything. |
-   | `user` | `usbguard-rs` authorizes devices by policy. A device can copy the UUID of an allowed device. |
-   | `secure` | Like `user`, plus a key challenge: a copy of an allowed device does not pass. |
-   | `dponly`, `usbonly`, `nopcie` | No PCIe tunnels. Nothing to enforce. |
-
-2. If the level is `none`, open the firmware setup and set Thunderbolt security to "User Authorization" (or "Secure Connect", if available).
-   Some laptops hide this setting when Kernel DMA Protection is on. Then only the IOMMU protects you.
-
-3. Make sure the IOMMU protects against DMA from Thunderbolt devices.
-   `iommu_dma_protection=1` in `usbguard-cli thunderbolt list` means kernel DMA protection is on.
-   Otherwise add `intel_iommu=on` (or `amd_iommu=on`) to the kernel command line, and enable DMA protection in the firmware.
-
-4. Stop `boltd`. It writes the same sysfs attributes, and the daemon does not enforce Thunderbolt policy while a root process named `boltd` runs.
-   `boltd` is started by D-Bus, so mask it:
+2. If the level is `none`, set "User Authorization" (or "Secure Connect") in the firmware setup, if the firmware shows this setting.
+   If it does not, `usbguard-rs` cannot control Thunderbolt devices. Then the IOMMU is the only protection.
+3. Make sure that `iommu_dma_protection=1`. If it is `0`, add `intel_iommu=on` or `amd_iommu=on` to the kernel command line.
+4. Mask `boltd`:
 
    ```bash
    sudo systemctl mask --now bolt.service
    ```
 
-5. Allow your devices. Either connect them and use the tray (`Allow Permanently`) or `usbguard-cli ctl tb-allow-permanent <hash>`, or add rules for the devices that are authorized now:
-
-   ```bash
-   sudo usbguard-cli generate-policy --thunderbolt --output /tmp/tb.toml
-   ```
-
-   Copy the `[[thunderbolt_rules]]` entries into your policy. See [Policy Reference](policy.md#thunderbolt-and-usb4-devices).
-
-6. On a `secure` domain, each allowed device needs a key. Rules never create keys.
-   Use `Allow Permanently + enroll key` in the tray, or `usbguard-cli ctl tb-allow-permanent <hash>`, while the device is connected and not yet authorized.
-   Keys are stored in `/var/lib/usbguard-rs/thunderbolt/keys` (created by `StateDirectory=usbguard-rs`, mode `0700`).
-
-7. Decide what to do with the firmware boot ACL, if `thunderbolt list` shows one (`boot_acl=N/M used`).
-   Devices in it get PCIe access at power-on, by UUID only and without a key check, before `usbguard-rs` runs.
-   The default `boot_acl = "keep"` never changes it, and `validate` warns while it is not empty.
-   Set `boot_acl = "clear"` in `[thunderbolt]` unless you boot from a Thunderbolt drive or need a dock device in the firmware setup.
-
-8. Optional: if you do not use Thunderbolt networking between two computers, add `thunderbolt.xdomain=0` to the kernel command line. `usbguard-rs` does not control host-to-host links.
-
-> **Caution:** Some systems cannot take PCIe access away from a connected device (`deauthorization=0` in `thunderbolt list`).
-> There, blocking an already-authorized device takes effect only after it is unplugged, and a temporary allow lasts until unplug.
-
-> **Caution:** On systems that can take PCIe access away (`deauthorization=1`), the daemon deauthorizes connected devices that have no allow rule when it starts (`present_device_action = "apply_policy"`). If you boot from a Thunderbolt disk, add an allow rule for it before you enable the daemon, or set `present_device_action = "keep"` in `[thunderbolt]`.
+5. Approve your Thunderbolt devices before you depend on them. If you boot from a Thunderbolt disk, approve it before you enable the daemon, or set `present_device_action = "keep"` in `[thunderbolt]`.
 
 ## Niri Compositor Setup
 
@@ -252,4 +216,5 @@ The package installs:
 - `/usr/share/dbus-1/system.d/org.usbguardrs1.conf`
 - `/usr/share/polkit-1/actions/org.usbguardrs1.policy`
 - `/usr/share/doc/usbguard-rs/niri-usbguard-rs.kdl`
+- `/usr/share/doc/usbguard-rs/thunderbolt.md`
 - `/etc/usbguard-rs/policy.toml`

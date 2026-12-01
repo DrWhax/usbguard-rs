@@ -1,71 +1,138 @@
 # usbguard-rs
 
-A security-first, single-threaded, level-triggered Linux USB authorization daemon, GUI and CLI written in Rust.
+`usbguard-rs` controls which USB devices and Thunderbolt/USB4 devices a Linux computer accepts.
+It has a daemon, a command-line tool (`usbguard-cli`) and a menubar application (`usbguard-tray`).
+It is written in Rust.
 
-## CLI Usage
+## Functions
+
+- Blocks USB devices that the policy does not allow. It can allow only some interfaces of a device (for example, the smartcard of a YubiKey, but not its keyboard).
+- Controls which Thunderbolt and USB4 devices get PCIe access (experimental, see below).
+- Reads the policy from strict TOML files that only root can write.
+- Reads the device state from `/sys` again after each event. A lost event cannot leave a device authorized.
+- Lets an administrator approve devices temporarily or permanently, from the menubar or the command line. Each approval needs Polkit authorization.
+- Writes a JSON audit record for each decision to journald.
+- Optional: an HID-BPF guard that removes hidden keyboard functions from HID devices.
+
+## Quick Start
+
+1. Build and install. See [Installation](docs/installation.md).
+2. Make a policy from the USB devices that are connected now:
+
+   ```bash
+   sudo usbguard-cli generate-policy --output /etc/usbguard-rs/policy.d/10-base.toml
+   ```
+
+3. Check the policy:
+
+   ```bash
+   sudo usbguard-cli validate /etc/usbguard-rs/policy.d --strict-perms
+   ```
+
+4. Start the daemon and the menubar application:
+
+   ```bash
+   sudo systemctl enable --now usbguard-rs-desktop.service
+   systemctl --user enable --now usbguard-tray.service
+   ```
+
+5. Connect a new USB device. The daemon blocks it. Approve it from the menubar icon.
+
+## Command-Line Usage
+
 ```bash
-# Inspect live USB devices or a raw binary descriptor file
+# Show the USB devices, or parse a descriptor file
 usbguard-cli inspect [--sysfs-root /sys | --descriptor <path>]
 
-# Generate a strict v1 TOML policy from currently connected USB devices (atomic 0600 write)
-usbguard-cli generate-policy --output /etc/usbguard-rs/policy.toml
+# Make a policy from the connected USB devices (with --thunderbolt, also from the authorized Thunderbolt devices)
+usbguard-cli generate-policy [--thunderbolt] --output /etc/usbguard-rs/policy.toml
 
-# Validate and lint a policy file or drop-in directory
+# Check a policy file or directory, and the Thunderbolt setup of the computer
 usbguard-cli validate /etc/usbguard-rs/policy.toml --strict-perms
 
-# Explain why a device would be allowed, blocked, or rejected
+# Show why the policy allows, blocks or rejects a device
 usbguard-cli explain /etc/usbguard-rs/policy.toml --id 1050:0407 --interfaces 03:01:01,0b:00:00
 
-# Inspect a Linux HID report descriptor for hidden keyboard/mouse/consumer usages
+# Show the keyboard, mouse and consumer functions in an HID report descriptor
 usbguard-cli inspect-hid /sys/bus/hid/devices/<id>/report_descriptor
 
-# Query or control a running daemon over Varlink
+# Show the Thunderbolt domains, devices and warnings
+usbguard-cli thunderbolt list
+
+# Delete the stored key of a Thunderbolt device
+sudo usbguard-cli thunderbolt forget <unique_id>
+
+# Send a request to the daemon over Varlink (the daemon must use --varlink)
 usbguard-cli ctl --socket /run/usbguard-rs/control.sock list-devices
 usbguard-cli ctl --socket /run/usbguard-rs/control.sock list-rules
 usbguard-cli ctl --socket /run/usbguard-rs/control.sock audit-log
 usbguard-cli ctl --socket /run/usbguard-rs/control.sock reload
 usbguard-cli ctl --socket /run/usbguard-rs/control.sock override <hash> allow 300
-
-# Thunderbolt/USB4: domains, devices and host warnings; approve devices through the daemon
-usbguard-cli thunderbolt list
+usbguard-cli ctl --socket /run/usbguard-rs/control.sock allow-permanent <hash>
 usbguard-cli ctl --socket /run/usbguard-rs/control.sock tb-list
+usbguard-cli ctl --socket /run/usbguard-rs/control.sock tb-override <hash> allow 3600
 usbguard-cli ctl --socket /run/usbguard-rs/control.sock tb-allow-permanent <hash>
 ```
 
+## Thunderbolt and USB4 (Experimental)
+
+`usbguard-rs` can decide which Thunderbolt and USB4 devices (docks, eGPUs, external disks) get PCIe access.
+It replaces `boltd` for this function.
+
+- The firmware must use security level `user` or `secure`. At level `none`, the firmware gives every device PCIe access, and `usbguard-rs` only reports the devices.
+- At level `secure`, a device must also pass a key check. A copy of an allowed device does not pass.
+- Approve a device in the "Thunderbolt / USB4" section of the menubar window, with `usbguard-cli ctl tb-allow-permanent`, or with a `[[thunderbolt_rules]]` entry.
+- Thunderbolt approvals have their own Polkit actions and their own Varlink access list (`--allow-thunderbolt-uid`). USB approval rights do not give PCIe access.
+
+These functions have unit tests and tests on a simulated sysfs tree. They are not yet tested on real Thunderbolt hardware at level `user` or `secure`.
+See the [Thunderbolt guide](docs/thunderbolt.md) for setup, approval and troubleshooting.
+
 ## Known Limitations
-- **Mouse receivers and touchpads stop working while the HID probe gate is on, unless you add their drivers.**
-  With `usbguard-hid-bpf-gate.service` enabled, a guarded HID device must bind to `hid-generic` or to a driver in `/etc/usbguard-rs/hid-bpf-drivers.allow`.
-  Otherwise the device is unbound and sends no input. This affects any USB HID device that uses a special driver, for example wireless mouse/keyboard receivers (Logitech Unifying/Bolt: `hid_logitech_dj`, `hid_logitech_hidpp`) and touchpads (`hid-multitouch`).
-  Add both the module name (`modprobe --resolve-alias $(cat /sys/bus/hid/devices/<dev>/modalias)`) and the driver name (`/sys/bus/hid/drivers/`) to the allowlist (see `packaging/hid-bpf-drivers.allow.example`). The loader logs the name of each refused driver.
-  Add a driver only if you trust it: a HID driver can put a keyboard back into the report descriptor after the guard has removed it.
-- **A temporary "allow" override is broad.** It authorizes **all** interfaces of the device (it ignores `allow_interfaces`). It also applies to every device with the same hash, on any port, until it expires. A copy of the device with the same descriptors and serial number is allowed too.
-- **Any active local user can list devices over D-Bus.** `org.usbguardrs1.Manager.ListDevices` is `allow_active=yes`, so users in an active session can read device serial numbers and hashes without a password. This stays as-is because the tray's background refresh depends on it. Changing it to `auth_admin_keep` makes the tray prompt for a password.
 
-- **Thunderbolt enforcement depends on the firmware.** At security level `none` (common default) the firmware authorizes every Thunderbolt device and `usbguard-rs` can only report it. At level `user`, a device can copy the UUID of an allowed device; only level `secure` checks a key. Many systems cannot take PCIe access away from a connected device: a block then takes effect at the next connection. See [Installation](docs/installation.md#thunderbolt-and-usb4-setup).
+- **The HID probe gate stops mouse receivers and touchpads that use a special driver.**
+  With `usbguard-hid-bpf-gate.service`, a guarded HID device must use `hid-generic` or a driver in `/etc/usbguard-rs/hid-bpf-drivers.allow`.
+  Otherwise the device gets no driver and sends no input. Examples: Logitech Unifying/Bolt receivers (`hid_logitech_dj`, `hid_logitech_hidpp`) and touchpads (`hid-multitouch`).
+  Add the module name (`modprobe --resolve-alias $(cat /sys/bus/hid/devices/<dev>/modalias)`) and the driver name (`/sys/bus/hid/drivers/`) to the allowlist. See `packaging/hid-bpf-drivers.allow.example`. The loader logs each driver that it refuses.
+  Add only drivers that you trust. A HID driver can add a keyboard to the report descriptor again after the guard removed it.
+- **A temporary USB "allow" is broad.** It authorizes all interfaces of the device. It ignores `allow_interfaces`.
+  It applies to every device with the same hash, on all ports, until it expires. A copy of the device with the same descriptors and serial number also gets access.
+- **All active local users can list devices over D-Bus.** `org.usbguardrs1.Manager.ListDevices` is `allow_active=yes`. Users in an active session can read serial numbers, Thunderbolt UUIDs and hashes without a password.
+  The background refresh of the tray needs this. If you change it to `auth_admin_keep`, the tray asks for a password.
+- **Thunderbolt control depends on the firmware.** Many laptops use level `none` and do not let you change it.
+  At level `user`, a device can copy the UUID of an allowed device. Only level `secure` checks a key.
+  Many computers cannot take PCIe access away from a connected device. On these computers, a block starts at the next connection.
+  See the [Thunderbolt guide](docs/thunderbolt.md).
 
-See [Security Model](docs/security.md) for details.
+See [Security Model](docs/security.md) for more information.
 
-## Build, Test & Fuzz
+## Build, Test and Fuzz
+
 ```bash
-# Default (minimal headless + Varlink, zero external crates)
+# Default build: headless daemon and Varlink, no external crates
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Desktop mode (single-threaded Tokio + zbus D-Bus + async Polkit + async Varlink)
+# Desktop build: D-Bus, Polkit, async Varlink and the menubar application
 cargo test --workspace --all-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-# Nightly libFuzzer targets (5 parsers: descriptors, policy TOML, uevent, Varlink, HID report)
+# libFuzzer targets (nightly): descriptors, policy TOML, uevent, Varlink, HID report
 cd fuzz && cargo +nightly fuzz run fuzz_descriptors
 ```
 
+The `usbguard-sysfs` crate compiles only on Linux.
+
 ## Documentation
-See [docs/README.md](docs/README.md) for full documentation in Simplified Technical English:
+
+The documentation uses Simplified Technical English. Start at [docs/README.md](docs/README.md).
+
 - [Architecture](docs/architecture.md)
 - [Installation](docs/installation.md)
 - [Policy Reference](docs/policy.md)
 - [Operations Guide](docs/operations.md)
+- [Thunderbolt and USB4 Devices](docs/thunderbolt.md)
 - [Security Model](docs/security.md)
 
 ## Packaging
-See `packaging/` for `usbguard-rs.service`, `org.usbguardrs1.conf`, `org.usbguardrs1.policy`, `policy.toml.example`, and an Arch `PKGBUILD`.
+
+The `packaging/` directory contains the systemd units, the D-Bus configuration (`org.usbguardrs1.conf`), the Polkit actions (`org.usbguardrs1.policy`), an example policy (`policy.toml.example`) and an Arch Linux `PKGBUILD`.

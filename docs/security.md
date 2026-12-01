@@ -55,9 +55,9 @@ The daemon opens `NETLINK_KOBJECT_UEVENT` with these protections:
 - Binds to `nl_groups = 1` and `nl_pid = 0`.
 - Enables `SO_PASSCRED` and checks that `SCM_CREDENTIALS` has `pid == 0`, `uid == 0`, and `gid == 0`.
 - Checks that the sender address has `nl_pid == 0` and `nl_groups == 1`.
-- Attaches a classic BPF filter (`SO_ATTACH_FILTER`) that drops short datagrams, `libudev` datagrams and datagrams that do not start with a lowercase action. The daemon then accepts only `SUBSYSTEM=usb` and `DEVTYPE=usb_device` events in userspace.
+- Attaches a classic BPF filter (`SO_ATTACH_FILTER`) that drops short datagrams, `libudev` datagrams and datagrams that do not start with a lowercase action. The daemon then accepts only `SUBSYSTEM=usb` with `DEVTYPE=usb_device`, and `SUBSYSTEM=thunderbolt` with `DEVTYPE=thunderbolt_device` or `thunderbolt_domain`, in userspace.
 - Rejects any `DEVPATH` that contains `..` or escapes `<sysfs_root>`.
-- Handles `ENOBUFS` by reconciling every device in `/sys/bus/usb/devices`.
+- Handles `ENOBUFS` by reconciling every device in `/sys/bus/usb/devices` and `/sys/bus/thunderbolt/devices`.
 
 ### Fail-Closed Reconciliation
 

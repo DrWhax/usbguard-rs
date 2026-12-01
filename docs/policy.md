@@ -128,6 +128,7 @@ When the device matches:
 ## Thunderbolt and USB4 Devices
 
 The `[thunderbolt]` section and the `[[thunderbolt_rules]]` array decide which Thunderbolt and USB4 devices get PCIe tunnels.
+See the [Thunderbolt guide](thunderbolt.md) for setup and approval procedures.
 USB devices behind a dock are separate: `[[rules]]` decides those.
 
 The daemon enforces Thunderbolt policy only on domains whose firmware security level is `user` or `secure`.

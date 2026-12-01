@@ -436,8 +436,10 @@ impl fmt::Display for ThunderboltHostWarning {
         match self {
             Self::SecurityNone { domain } => write!(
                 f,
-                "{domain}: security level is none: the firmware gives every Thunderbolt device PCIe access. \
-Set Thunderbolt security to \"User Authorization\" in the firmware setup."
+                "{domain}: security level is none: the firmware gives every Thunderbolt device PCIe access, \
+and usbguard-rs cannot enforce Thunderbolt policy. If the firmware setup offers it, set Thunderbolt \
+security to \"User Authorization\"; otherwise only the IOMMU (iommu_dma_protection) protects against \
+Thunderbolt devices."
             ),
             Self::SecurityUnknown { domain } => {
                 write!(f, "{domain}: unknown security level: Thunderbolt devices are not enforced")
